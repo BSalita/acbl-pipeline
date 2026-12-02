@@ -10,7 +10,8 @@ Performs following steps:
     2) Clean data.
     3) Avoids creating new columns other than renames.
     4) Create a single dataframe suitable for board/player analysis.
-    5) If tournament, enrich with club MasterPoints.
+    5) If tournament, enrich with club MasterPoints as of the session date
+       (last club game strictly before it; null when there is none).
     6) Write dataframe to disk using parquet (fastest).
 
 Requirements:
@@ -418,6 +419,55 @@ def club_board_results_clean():
     return brs_df
 
 
+def _as_date(df: pl.DataFrame, col: str) -> pl.Expr:
+    """`col` as pl.Date; club dates are text such as '2020-02-19 00:00:00'."""
+    dt = df.schema[col]
+    if dt == pl.String:
+        return pl.col(col).str.slice(0, 10).str.to_date("%Y-%m-%d")
+    return pl.col(col).cast(pl.Date)
+
+
+def add_club_masterpoints_as_of(brs_df: pl.DataFrame, club_players: pl.DataFrame) -> pl.DataFrame:
+    """Add MasterPoints_{N,E,S,W} to tournament rows from club results.
+
+    `club_players` has Player_ID, MasterPoints and Date, one row per club seat.
+    A seat gets the player's club MasterPoints from their last club game
+    strictly before the tournament row's Date (the highest value when they
+    played more than one club game that day), or null when there is none.
+    Row order and every other column of `brs_df` are unchanged.
+    """
+    club = (
+        club_players
+        .select(
+            # Club ids are integers. Tournament ids stay strings because a
+            # few are temporary numbers such as #155.
+            pl.col("Player_ID").cast(pl.String),
+            pl.col("MasterPoints"),
+            _as_date(club_players, "Date").alias("_mp_date"),
+        )
+        .drop_nulls()
+        .group_by("Player_ID", "_mp_date")
+        .agg(pl.col("MasterPoints").max())
+        .sort("_mp_date")
+    )
+    out = brs_df.with_row_index("_mp_row").with_columns(_as_date(brs_df, "Date").alias("_mp_date"))
+    for pos in "NESW":
+        pid = f"Player_ID_{pos}"
+        if pid not in out.columns:
+            continue
+        looked_up = (
+            out.select("_mp_row", "_mp_date", pl.col(pid).cast(pl.String).alias("Player_ID"))
+            .sort("_mp_date")
+            .join_asof(club, on="_mp_date", by="Player_ID", strategy="backward",
+                       allow_exact_matches=False, check_sortedness=False)
+            .select("_mp_row", pl.col("MasterPoints").alias(f"MasterPoints_{pos}"))
+        )
+        out = out.join(looked_up, on="_mp_row", how="left", maintain_order="left")
+    if out.height != brs_df.height:
+        raise RuntimeError(f"MasterPoints join changed the row count: {brs_df.height} -> {out.height}")
+    return out.sort("_mp_row").drop("_mp_row", "_mp_date")
+
+
 def tournament_board_results_clean():
     """Process tournament board results."""
     print("Processing tournament board results...")
@@ -588,33 +638,13 @@ def tournament_board_results_clean():
                 )
         
         if club_players:
-            # Combine all club player data and get latest MasterPoints per player
-            club_players_combined = pl.concat(club_players, how="vertical")
-            latest_masterpoints = (
-                club_players_combined
-                .sort("Date", descending=True)
-                .group_by("Player_ID")
-                .agg([
-                    pl.col("MasterPoints").first().alias("MasterPoints")
-                ])
-                # Club ids are integers. Tournament ids stay strings because a
-                # few are temporary numbers such as #155.
-                .with_columns(pl.col("Player_ID").cast(pl.String))
-            )
-            
-            # Join MasterPoints to tournament data for each position
-            for pos in "NESW":
-                if f"Player_ID_{pos}" in brs_df.columns:
-                    brs_df = brs_df.join(
-                        latest_masterpoints.select([
-                            pl.col("Player_ID"),
-                            pl.col("MasterPoints").alias(f"MasterPoints_{pos}")
-                        ]),
-                        left_on=f"Player_ID_{pos}",
-                        right_on="Player_ID",
-                        how="left"
-                    )
-            print("MasterPoints enrichment complete")
+            # Each seat gets the player's club total from the last club game
+            # strictly before the tournament session's date. Until 2026-12-02
+            # this took the player's latest club total, so a 2017 session
+            # carried a 2026 value (leaked into 5c and the Elo start ratings).
+            brs_df = add_club_masterpoints_as_of(brs_df, pl.concat(club_players, how="vertical"))
+            known = brs_df.select(pl.col("MasterPoints_N").is_not_null().mean()).item()
+            print(f"MasterPoints enrichment complete (as of the session date; North known on {known:.1%} of rows)")
         else:
             print("No club player data found for enrichment")
     else:

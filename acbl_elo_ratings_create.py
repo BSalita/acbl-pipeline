@@ -54,6 +54,7 @@ PLAYER_BOOST_UNTIL_BOARDS = 200
 START_CONST = 1455.15
 START_PER_LOG_MP = 10.17
 START_PER_LOG_PLATINUM = 12.29
+START_FIT_BEFORE = datetime(2025, 1, 1).date()
 TOURNAMENT_AWARDS_FILENAME = 'acbl_tournament_player_awards.parquet'
 SIDES = ("club", "tournament")
 PLAYER_OUTPUT_COLS = [
@@ -304,8 +305,28 @@ def load_side(club_or_tournament):
     return _sanitize_session_mp_top(df)
 
 
+def unknown_masterpoints_fill(df: pl.DataFrame) -> float:
+    """MasterPoints used for a seat whose total is unknown: the median known
+    seat value on rows before START_FIT_BEFORE (the window the start weights
+    were fitted on), 0 if there are none."""
+    early = df.filter(pl.col("Date") < START_FIT_BEFORE)
+    vals = pl.concat([early.select(pl.col(f"MasterPoints_{s}").cast(pl.Float64).alias("mp")) for s in "NESW"])
+    med = vals.select(pl.col("mp").fill_nan(None).median()).item()
+    return 0.0 if med is None else float(med)
+
+
 def add_start_ratings(df: pl.DataFrame, plat_cum: pl.DataFrame) -> pl.DataFrame:
-    """Per-seat ``_Elo_Start_{seat}``: the rating a player starts from if this is their first board."""
+    """Per-seat ``_Elo_Start_{seat}``: the rating a player starts from if this is their first board.
+
+    Every seat gets a value. The kernel takes a player's first non-null start
+    in processing order, so a null here would let a later session's
+    MasterPoints set the start. Since 2026-12-02 tournament MasterPoints are
+    as of the session date (step 2b) and unknown before a player's first club
+    game; those seats use unknown_masterpoints_fill().
+    """
+    mp_fill = unknown_masterpoints_fill(df)
+    print(f"start ratings: unknown MasterPoints filled with {mp_fill:.1f} "
+          f"(median known seat value before {START_FIT_BEFORE})")
     keys = pl.concat([
         df.select(pl.col(f"Player_ID_{s}").cast(pl.Utf8).alias("Player_ID"), "Date") for s in "NESW"
     ]).drop_nulls("Player_ID")
@@ -316,7 +337,8 @@ def add_start_ratings(df: pl.DataFrame, plat_cum: pl.DataFrame) -> pl.DataFrame:
             .join(plat, on=["_pid", "Date"], how="left", maintain_order="left")
             .with_columns(
                 (START_CONST
-                 + START_PER_LOG_MP * pl.col(f"MasterPoints_{s}").cast(pl.Float64).log1p()
+                 + START_PER_LOG_MP * pl.col(f"MasterPoints_{s}").cast(pl.Float64)
+                   .fill_nan(None).fill_null(mp_fill).log1p()
                  + START_PER_LOG_PLATINUM * pl.col("_plat").fill_null(0.0).log1p()
                  ).alias(f"_Elo_Start_{s}")
             )

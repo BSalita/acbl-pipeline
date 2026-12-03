@@ -315,6 +315,58 @@ def unknown_masterpoints_fill(df: pl.DataFrame) -> float:
     return 0.0 if med is None else float(med)
 
 
+def _normalized_name(col: str) -> pl.Expr:
+    """Lower case, accents dropped, spaces collapsed; null when it has no letter."""
+    n = (
+        pl.col(col).cast(pl.String).str.normalize("NFKD").str.replace_all(r"\p{M}", "")
+        .str.to_lowercase().str.replace_all(r"\s+", " ").str.strip_chars()
+    )
+    return pl.when(n.str.contains(r"\p{L}")).then(n).otherwise(None)
+
+
+def kernel_player_ids(df: pl.DataFrame, side: str) -> pl.DataFrame:
+    """Per-seat ``_Kid_{seat}``: the identity the player Elo kernel rates.
+
+    A numbered seat is its Player_ID. All seats without a number used to share
+    one slot pinned at 1500, so a partnership with an unnumbered player was
+    rated (player + 1500) / 2 and the numbered partner had to carry the whole
+    pair's strength (found 2026-12-03: a novice near the top of club Elo who
+    always played with one unnumbered partner). A club seat without a number now
+    gets the numbered player of the same normalized name at that club when
+    there is exactly one, else its own provisional identity ``U<club>:<name>``.
+    Tournament seats without a number (0.3%) and nameless seats keep the
+    pinned slot. These identities exist only inside the kernel; the output
+    keeps Player_ID null and these seats' ratings empty, as before.
+    """
+    pid = {s: pl.col(f"Player_ID_{s}").cast(pl.String) for s in "NESW"}
+    if side != "club" or "Club" not in df.columns:
+        return df.with_columns(pid[s].alias(f"_Kid_{s}") for s in "NESW")
+    club = pl.col("Club").cast(pl.String)
+    seats = pl.concat([
+        df.select(club.alias("_club"), _normalized_name(f"Player_Name_{s}").alias("_name"), pid[s].alias("_pid"))
+        for s in "NESW"
+    ]).drop_nulls(["_club", "_name"]).unique()
+    numbered_once = (
+        seats.drop_nulls("_pid").group_by("_club", "_name")
+        .agg(pl.col("_pid").n_unique().alias("_n"), pl.col("_pid").first().alias("_num"))
+        .filter(pl.col("_n") == 1).drop("_n")
+    )
+    out = df
+    for s in "NESW":
+        out = (
+            out.with_columns(club.alias("_club"), _normalized_name(f"Player_Name_{s}").alias("_name"))
+            .join(numbered_once, on=["_club", "_name"], how="left", maintain_order="left")
+            .with_columns(
+                pl.coalesce(
+                    pid[s], pl.col("_num"),
+                    pl.when(pl.col("_club").is_not_null()).then(pl.lit("U") + pl.col("_club") + pl.lit(":") + pl.col("_name")),
+                ).alias(f"_Kid_{s}")
+            )
+            .drop("_club", "_name", "_num")
+        )
+    return out
+
+
 def add_start_ratings(df: pl.DataFrame, plat_cum: pl.DataFrame) -> pl.DataFrame:
     """Per-seat ``_Elo_Start_{seat}``: the rating a player starts from if this is their first board.
 
@@ -351,6 +403,9 @@ def joint_player_elo(sides: dict, seeds: dict) -> dict:
     """Player Elo over club and tournament together; each side's output columns, row-aligned."""
     parts = []
     for k, (side, df) in enumerate(sides.items()):
+        df = kernel_player_ids(df, side)
+        unnumbered = sum(df.select(pl.col(f"Player_ID_{s}").is_null() & pl.col(f"_Kid_{s}").is_not_null()).to_series().sum() for s in "NESW")
+        print(f"[{side}] seats without a player number rated under a name identity: {unnumbered:,}")
         parts.append(df.select(
             pl.lit(k, pl.Int8).alias("_side"),
             pl.int_range(pl.len(), dtype=pl.Int64).alias("_row"),
@@ -360,8 +415,9 @@ def joint_player_elo(sides: dict, seeds: dict) -> dict:
             pl.col("Pct_NS").cast(pl.Float32),
             pl.col("MP_Top").cast(pl.Float32),
             pl.col("strata_bucket").cast(pl.Utf8),
-            *[pl.col(f"Player_ID_{s}").cast(pl.Utf8) for s in "NESW"],
+            *[pl.col(f"_Kid_{s}").alias(f"Player_ID_{s}") for s in "NESW"],
             *[pl.col(f"_Elo_Start_{s}") for s in "NESW"],
+            *[pl.col(f"Player_ID_{s}").is_null().alias(f"_NoID_{s}") for s in "NESW"],
         ))
     joint = pl.concat(parts).sort("Date", maintain_order=True)
     print(f"Joint player stream: {joint.height:,} rows; seeds {seeds}")
@@ -378,6 +434,14 @@ def joint_player_elo(sides: dict, seeds: dict) -> dict:
         global_stdev_ew=seeds.get("player_ew"),
     )
     print(f"Joint player Elo: {time.time()-t:.0f}s")
+    # Seats without a player number keep empty ratings in the output, as when
+    # they shared the pinned slot; their name identities only feed the kernel.
+    out = out.with_columns(
+        *[pl.when(pl.col(f"_NoID_{s}")).then(float("nan")).otherwise(pl.col(c)).cast(pl.Float32).alias(c)
+          for s in "NESW" for c in (f"Elo_R_{s}_Before", f"Elo_R_{s}")],
+        *[pl.when(pl.col(f"_NoID_{s}")).then(0).otherwise(pl.col(f"Elo_N_{s}")).cast(pl.Int32).alias(f"Elo_N_{s}")
+          for s in "NESW"],
+    )
     return {
         side: out.filter(pl.col("_side") == k).sort("_row").select(PLAYER_OUTPUT_COLS)
         for k, side in enumerate(sides)

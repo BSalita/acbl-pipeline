@@ -4,7 +4,8 @@
 Checks:
     - Doubled contracts survive in club data (spaced contracts like '5 C x' lost the X).
     - The raw ACBL 'result' / 'tricks_taken' strings are gone; Result and Tricks agree.
-    - Player id 0 (missing ACBL number) is stored as null, and Elo does not rate null seats.
+    - Player id 0 (missing ACBL number) is stored as null, and Elo rates a null seat only
+      under a club name identity (club seat with a name; 2026-12-03 unnumbered-partner fix).
     - Pair keys are null with an unknown member and ordered as strings.
     - A pair's session-start and session-end ratings are its own, and never missing
       (2026-11-15 fix in mlBridgeAugmentLib.compute_event_start_end_elo_columns).
@@ -143,19 +144,30 @@ def check_board_results(path: pathlib.Path, *, club: bool) -> list[Check]:
     return checks
 
 
+def _provisional_identity(schema: pl.Schema, seat: str) -> pl.Expr:
+    """A club seat without a number that has a club and a name with a letter. Since
+    2026-12-03 acbl_elo_ratings_create.kernel_player_ids rates such a seat under the
+    club's numbered player of that name, or under its own name + club identity."""
+    if "Club" not in schema or f"Player_Name_{seat}" not in schema:
+        return pl.lit(False)
+    return (
+        pl.col("Club").is_not_null()
+        & pl.col(f"Player_Name_{seat}").cast(pl.String).str.contains(r"\p{L}")
+    ).fill_null(False)
+
+
 def check_board_elo(path: pathlib.Path) -> list[Check]:
+    schema = pl.read_parquet_schema(path)
+    unnumbered_rated = {s: pl.col(f"Player_ID_{s}").is_null() & pl.col(f"Elo_R_{s}").is_not_nan() for s in SEATS}
     stats = _collect(
         _scan(path).select(
-            **{
-                f"rated_null_{s}": (
-                    pl.col(f"Player_ID_{s}").is_null() & pl.col(f"Elo_R_{s}").is_not_nan()
-                ).sum()
-                for s in SEATS
-            },
+            **{f"rated_null_{s}": (e & ~_provisional_identity(schema, s)).sum() for s, e in unnumbered_rated.items()},
+            **{f"provisional_{s}": (e & _provisional_identity(schema, s)).sum() for s, e in unnumbered_rated.items()},
             **{f"zero_{s}": _zero_id(f"Player_ID_{s}").sum() for s in SEATS},
         )
     ).row(0, named=True)
     rated = sum(stats[f"rated_null_{s}"] for s in SEATS)
+    provisional = sum(stats[f"provisional_{s}"] for s in SEATS)
     zeros = sum(stats[f"zero_{s}"] for s in SEATS)
     # A pair's session-start and session-end ratings are its own. They were taken per pair
     # number until 2026-11-15, and pair numbers repeat in every section of a session.
@@ -173,7 +185,11 @@ def check_board_elo(path: pathlib.Path) -> list[Check]:
     ).row(0, named=True)
     wrong = sum(pair_stats.values())
     return [
-        Check(f"{path.name}: no rating for seats without an id", rated == 0, f"{rated:,} rated null seats"),
+        Check(
+            f"{path.name}: no rating for seats without an id or a club name",
+            rated == 0,
+            f"{rated:,} rated null seats ({provisional:,} rated under a club name identity, allowed)",
+        ),
         Check(f"{path.name}: no player id 0", zeros == 0, f"{zeros:,} zero ids"),
         Check(
             f"{path.name}: pair start/end rating is the pair's own",

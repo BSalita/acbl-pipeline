@@ -74,6 +74,15 @@ SHRINKAGE_DEFAULT_PRIOR_SESSIONS = 0  # 0 since 2026-11-25 (the API and app defa
 # post-threshold sessions and silently applied the minimum twice.
 PERSISTED_ELO_MINIMUM_SESSIONS = 1
 
+# Seats without a player number: write their name-identity ratings into the
+# board-level Elo columns (True) or leave them NaN as before (False). With
+# True the board-level ratings predict club section ranks better (2026-12-03,
+# Spearman +0.0037 on 2025 and +0.0052 on 2026, +-0.0008); with False the
+# numbered partner's corrected rating sits beside a flat 1500 again. Player
+# lookups and the Top Players listing need a Player_ID, so these seats stay
+# out of them either way.
+KEEP_UNNUMBERED_SEAT_RATINGS = True
+
 
 def _compute_shrinkage_metadata(
     player_elo_lookup: pl.DataFrame,
@@ -335,8 +344,8 @@ def kernel_player_ids(df: pl.DataFrame, side: str) -> pl.DataFrame:
     gets the numbered player of the same normalized name at that club when
     there is exactly one, else its own provisional identity ``U<club>:<name>``.
     Tournament seats without a number (0.3%) and nameless seats keep the
-    pinned slot. These identities exist only inside the kernel; the output
-    keeps Player_ID null and these seats' ratings empty, as before.
+    pinned slot. The output keeps Player_ID null; whether these seats'
+    ratings are written is KEEP_UNNUMBERED_SEAT_RATINGS.
     """
     pid = {s: pl.col(f"Player_ID_{s}").cast(pl.String) for s in "NESW"}
     if side != "club" or "Club" not in df.columns:
@@ -436,6 +445,11 @@ def joint_player_elo(sides: dict, seeds: dict) -> dict:
     print(f"Joint player Elo: {time.time()-t:.0f}s")
     # Seats without a player number keep empty ratings in the output, as when
     # they shared the pinned slot; their name identities only feed the kernel.
+    if KEEP_UNNUMBERED_SEAT_RATINGS:
+        return {
+            side: out.filter(pl.col("_side") == k).sort("_row").select(PLAYER_OUTPUT_COLS)
+            for k, side in enumerate(sides)
+        }
     out = out.with_columns(
         *[pl.when(pl.col(f"_NoID_{s}")).then(float("nan")).otherwise(pl.col(c)).cast(pl.Float32).alias(c)
           for s in "NESW" for c in (f"Elo_R_{s}_Before", f"Elo_R_{s}")],
@@ -467,6 +481,15 @@ def write_side(club_or_tournament: str, df: pl.DataFrame, player_cols: pl.DataFr
     # did (the player Elo_E_NS/EW replace the pair ones).
     df = df.drop([c for c in player_cols.columns if c in df.columns]).hstack(player_cols)
     df = mlBridgeAugmentLib.compute_event_start_end_elo_columns(df)
+    # Session start/end are taken per (session, Player_ID), so the seats
+    # without a number in a session would share one value. A seat's _Before
+    # and after-session rating are already constant within the session.
+    df = df.with_columns(
+        *[pl.when(pl.col(f"Player_ID_{s}").is_null()).then(pl.col(f"Elo_R_{s}_Before"))
+          .otherwise(pl.col(f"Elo_R_{s}_EventStart")).alias(f"Elo_R_{s}_EventStart") for s in "NESW"],
+        *[pl.when(pl.col(f"Player_ID_{s}").is_null()).then(pl.col(f"Elo_R_{s}"))
+          .otherwise(pl.col(f"Elo_R_{s}_EventEnd")).alias(f"Elo_R_{s}_EventEnd") for s in "NESW"],
+    )
 
     # Save full Elo ratings
     acbl_club_elo_ratings_filename = f'acbl_{club_or_tournament}_elo_ratings.parquet'

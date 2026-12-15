@@ -51,6 +51,13 @@ for _p in (_SRC_DIR, _MLBRIDGE):
 import mlBridge.mlBridgeAugmentLib as mlBridgeAugmentLib
 import mlBridge.mlBridgeLib as mlBridgeLib
 import mlBridge.dds_ddss as dds_ddss
+import acbl_fast_augment
+
+# Exact fast paths for the suit-length arrays and the best-contract-by-EV
+# maxima (acbl_fast_augment.py). Same outputs as the original functions, which
+# they fall back to outside the checked domain. ACBL_FAST_3A=0 or --no-fast-3a
+# turns them off. Validated 2026-12-15: data/acbl-pipeline-speedups/README.md.
+FAST_3A_DEFAULT = os.environ.get('ACBL_FAST_3A', '1') != '0'
 
 rootPath = pathlib.Path('e:/bridge/data')
 acblPath = rootPath.joinpath('acbl')
@@ -112,6 +119,7 @@ def _code_fingerprint():
         'mlBridgeAugmentLib': pathlib.Path(mlBridgeAugmentLib.__file__),
         'mlBridgeLib': pathlib.Path(mlBridgeLib.__file__),
         'dds_ddss': pathlib.Path(dds_ddss.__file__),
+        'acbl_fast_augment': pathlib.Path(acbl_fast_augment.__file__),
     }
     code = {name: hashlib.sha256(p.read_bytes()).hexdigest() for name, p in modules.items()}
     versions = {
@@ -333,6 +341,9 @@ def _parse_args():
     parser.add_argument("--tournament", action="store_true", help="Process tournament data only")
     parser.add_argument("--force", action="store_true", help="Recompute even if inputs are unchanged")
     parser.add_argument("--data-dir", default=str(acblPath), help=f"Folder with the input, cache and output files (default {acblPath})")
+    parser.add_argument("--no-fast-3a", dest="fast_3a", action="store_false", default=FAST_3A_DEFAULT,
+                        help="Use the original suit-array and best-EV functions instead of the exact "
+                             "fast paths in acbl_fast_augment.py (same outputs; also ACBL_FAST_3A=0)")
     parser.add_argument("--suitc", action="store_true",
                         help="Add SC_* SuitC single-suit columns (needs SuitC.exe; first run ~1-2 h to fill the shared cache)")
     args = parser.parse_args()
@@ -349,10 +360,15 @@ if __name__ == "__main__":
     program_start_time = print_started()
 
     args = _parse_args()
+    if args.fast_3a:
+        acbl_fast_augment.install(mlBridgeAugmentLib)
+    print(f"Fast 3a paths (suit arrays, best EV): {'on' if args.fast_3a else 'off'}")
     for club_or_tournament in args.modes:
         t = time.time()
         augment_hand_records(club_or_tournament, acbl_path=args.data_dir, force=args.force, suitc=args.suitc)
         print(f"{club_or_tournament} elapsed time in seconds: {time.time()-t}")
+        if args.fast_3a:
+            print(f"Fast 3a calls so far: {acbl_fast_augment.stats()}")
         print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()))
         print("-" * 70, "\n")
 

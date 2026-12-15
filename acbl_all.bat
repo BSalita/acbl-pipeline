@@ -278,6 +278,19 @@ echo [Stage 3] Augmentation...
 ::         holdings take ~1-2 h (estimate, not measured here). Changing the
 ::         option recomputes 3a and 3c.
 ::         Guess_Foresight_Z (elo\foresight.py) needs these columns.
+:: OPTION: ACBL_FAST_3A=1 (default since 2026-12-15; ACBL_FAST_3A=0 or
+::         --no-fast-3a turns it off) computes the SL_*_CDHS/ML suit-length
+::         arrays from a 560-shape lookup and the 108 EV_*_Max/_Max_Col
+::         columns with NumPy (acbl_fast_augment.py), falling back to the
+::         original code outside the checked domain. Same outputs: on a full
+::         incremental tournament job (3,000 new deals) the augmented file and
+::         the cache matched the original code value for value. Those calls
+::         took 3 min 46 s / 3 min 30 s of the original's 13.6 / 16.5 min and
+::         13 s / 14 s with the fast paths; on 2026-12-01 they took 49 min (club
+::         44 min). Details: ..\data\acbl-pipeline-speedups\README.md.
+::         NOTE: the _small/_narrow 100K samples hold different rows from run
+::         to run with either setting: 3a's row order is not stable, and
+::         sample(seed=0) follows it.
 if not defined ACBL_SUITC set "ACBL_SUITC=1"
 set "SUITC_ARGS="
 if "%ACBL_SUITC%"=="1" set "SUITC_ARGS=--suitc"
@@ -624,6 +637,16 @@ if errorlevel 1 goto :error
 ::         shard set should exist at a time. The last target's shards
 ::         (tournament Pct_NS, 18 files, 88 GiB) stay until the next run.
 ::         Run this step alone (not via acbl_all.bat) when iterating on models.
+:: OPTION: ACBL_SHARD_LOADER=staged (default since 2026-12-15; =prefetch or
+::         --shard-loader prefetch for the earlier loader) feeds the GPU from
+::         four reusable pinned batch buffers filled from the memory-mapped
+::         shards, instead of reading each whole shard into memory. Same
+::         batches, loss and weights (checked on club Declarer_Direction,
+::         club Contract and tournament Pct_NS). One club classifier epoch
+::         over all 61 shards: 668 s -^> 460 s on average (6 pairs; ~700 s -^>
+::         ~457 s when the shards are not already in the file cache); peak
+::         RSS 29.5 -^> 20.7 GB. Not yet timed in a full 5c run. Details:
+::         ..\data\acbl-pipeline-speedups\README.md.
 echo   [5c] Training prediction models...
 set MPLBACKEND=Agg
 call :pyrun 5c acbl_prediction_train.py

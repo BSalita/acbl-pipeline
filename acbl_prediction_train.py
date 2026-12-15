@@ -327,6 +327,14 @@ def check_prediction_variance(pred_df, target_col: str, pred_col: str) -> float:
         print("   7e2 GOOD: Prediction variance is reasonable")
     return ratio
 
+# Shard loader for 5c training (mlBridgeAiLib.SHARD_LOADERS). See --shard-loader.
+# 'staged' since 2026-12-15: identical weights and loss on club Declarer_Direction,
+# club Contract and tournament Pct_NS; club classifier epochs 668 -> 460 s on
+# average (data/acbl-pipeline-speedups/README.md). ACBL_SHARD_LOADER=prefetch
+# or --shard-loader prefetch restores the earlier loader.
+SHARD_LOADER_DEFAULT = os.environ.get("ACBL_SHARD_LOADER", "staged")
+
+
 def _parse_cli_args():
     import argparse
     parser = argparse.ArgumentParser(description="Train ACBL prediction models.")
@@ -369,6 +377,15 @@ def _parse_cli_args():
               "Use for experiments so the served models are not overwritten."),
     )
     parser.add_argument(
+        "--shard-loader", choices=["prefetch", "staged"], default=SHARD_LOADER_DEFAULT,
+        help=("How training batches reach the GPU. 'staged' copies batches from "
+              "the memory-mapped shards into four reusable pinned buffers and "
+              "moves them on a separate CUDA stream; 'prefetch' reads each whole "
+              "shard into memory first (the loader before 2026-12-15). Same "
+              "batches, loss and weights either way. Default from "
+              f"ACBL_SHARD_LOADER, else {SHARD_LOADER_DEFAULT!r}."),
+    )
+    parser.add_argument(
         "--keep-row-order", action="store_true",
         help=("Write the training shards in train-file order (date order, one "
               "session's rows together), as before 2026-11-15. Default: mix the "
@@ -386,7 +403,7 @@ def _parse_cli_args():
             modes.append("tournament")
     targets = args.target if args.target else list(y_names)
     return (modes, targets, args.input_suffix, args.reuse_shards, args.save_debug_input,
-            args.keep_ev_duplicates, args.out_dir, not args.keep_row_order)
+            args.keep_ev_duplicates, args.out_dir, not args.keep_row_order, args.shard_loader)
 
 
 def _reusable_shards(saved_models_path: pathlib.Path, model_name: str):
@@ -539,7 +556,7 @@ def _prepare_target_frame(df: pl.DataFrame, y_name: str, *, for_training: bool) 
 def train_predictions(club_or_tournament, targets: Optional[List[str]] = None,
                       input_suffix: str = "_v2", reuse_shards: bool = False,
                       save_debug_input: bool = False, keep_ev_duplicates: bool = False,
-                      shuffle_rows: bool = True):
+                      shuffle_rows: bool = True, shard_loader: Optional[str] = None):
     """Train ACBL prediction models for the requested targets (default: all three).
 
     `shuffle_rows` mixes the training rows when the shards are written. The
@@ -559,7 +576,8 @@ def train_predictions(club_or_tournament, targets: Optional[List[str]] = None,
     selected_targets = [y for y in y_names if y in (targets or y_names)]
     print(f"\nProcessing {club_or_tournament} prediction training... "
           f"targets={selected_targets}  input_suffix='{input_suffix}'"
-          f"  reuse_shards={reuse_shards}  shuffle_rows={shuffle_rows}")
+          f"  reuse_shards={reuse_shards}  shuffle_rows={shuffle_rows}"
+          f"  shard_loader={shard_loader or SHARD_LOADER_DEFAULT}")
 
     # Load train and test one at a time. Holding both club frames plus a
     # working copy (~488 GB) plus a 24 GB shard is what froze the 512 GB box
@@ -903,6 +921,7 @@ def train_predictions(club_or_tournament, targets: Optional[List[str]] = None,
             seed=42,
             early_stop_patience=optimal_early_stop_patience,
             class_weights=class_weights,
+            shard_loader=shard_loader or SHARD_LOADER_DEFAULT,
             verbose=True
         )
         pth = pathlib.Path(model_path) if model_path else savedModelsPath / f"{model_name}.pth"
@@ -1070,7 +1089,7 @@ def train_predictions(club_or_tournament, targets: Optional[List[str]] = None,
 if __name__ == "__main__":
     mlBridge.pd_options_display()
     (cli_modes, cli_targets, cli_suffix, cli_reuse_shards, cli_save_debug_input,
-     cli_keep_ev_duplicates, cli_out_dir, cli_shuffle_rows) = _parse_cli_args()
+     cli_keep_ev_duplicates, cli_out_dir, cli_shuffle_rows, cli_shard_loader) = _parse_cli_args()
     if cli_out_dir is not None:
         outputPath = cli_out_dir
         savedModelsPath = cli_out_dir.joinpath('SavedModels')
@@ -1087,7 +1106,8 @@ if __name__ == "__main__":
                               input_suffix=cli_suffix, reuse_shards=cli_reuse_shards,
                               save_debug_input=cli_save_debug_input,
                               keep_ev_duplicates=cli_keep_ev_duplicates,
-                              shuffle_rows=cli_shuffle_rows)
+                              shuffle_rows=cli_shuffle_rows,
+                              shard_loader=cli_shard_loader)
     except KeyboardInterrupt:
         print("Interrupted during training", file=sys.stderr, flush=True)
         sys.exit(130)

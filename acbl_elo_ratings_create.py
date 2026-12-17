@@ -13,7 +13,8 @@ player, fed by club AND tournament results in one date-ordered stream, so
 both board-results files are always read. A player starts from
 START_CONST + START_PER_LOG_MP * ln(1 + masterpoints)
 + START_PER_LOG_PLATINUM * ln(1 + platinum points won before that day)
-instead of 1500, with K 6 and a 6x boost for the first 200 boards. Pair Elo
+instead of 1500, with K = max(4, 36 / sqrt(1 + boards / 40)) since 2026-12-17
+(K 6 with a 6x boost for the first 200 boards before). Pair Elo
 is unchanged (per side, per direction, K 24). --club / --tournament only
 choose which side's files are written.
 
@@ -51,6 +52,11 @@ acblPath = rootPath.joinpath('acbl')
 PLAYER_K_BASE = 6.0
 PLAYER_BOOST = 6.0
 PLAYER_BOOST_UNTIL_BOARDS = 200
+# Since 2026-12-17 (elo-parity-study, user "Yes, as recommended"): K falls with boards played,
+# K = max(4, 36 / sqrt(1 + boards / 40)), instead of 36 for 200 boards then 6. Holdout 2026-09 to 11:
+# club log loss -0.0022, tournament -0.0023, one-session swing p90 39 -> 30 displayed points.
+PLAYER_K_DECAY_N0 = 40.0
+PLAYER_K_FLOOR = 4.0
 START_CONST = 1455.15
 START_PER_LOG_MP = 10.17
 START_PER_LOG_PLATINUM = 12.29
@@ -436,6 +442,8 @@ def joint_player_elo(sides: dict, seeds: dict) -> dict:
         k_base=PLAYER_K_BASE,
         boost=PLAYER_BOOST,
         provisional_boost_until=PLAYER_BOOST_UNTIL_BOARDS,
+        k_decay_n0=PLAYER_K_DECAY_N0,
+        k_floor=PLAYER_K_FLOOR,
         merged=True,
         start_rating_cols=tuple(f"_Elo_Start_{s}" for s in "NSEW"),
         minimum_sessions=PERSISTED_ELO_MINIMUM_SESSIONS,

@@ -54,9 +54,40 @@ class DDSplitTokenTests(unittest.TestCase):
         out = self._clean("NS: C6 D5 H6 S5 N5", "EW: 1C 1D H6 S6 N6")
         self.assertEqual(out.height, 1)
 
-    def test_zero_dd_is_still_dropped(self) -> None:
-        out = self._clean("NS: 0", "EW: 0")
-        self.assertEqual(out.height, 0)
+    def test_zero_dd_is_kept_without_acbl_dd(self) -> None:
+        # 2016 online tournaments: DD and par are all "0", the deal is valid.
+        frame = pl.DataFrame([(19, self.OLDER, "1107741", "S", "E-W", "EW: 0", "NS: 0", "Par: 0")], schema={
+            "board": pl.Int16, "board_record_string": pl.String, "hand_record_id": pl.String,
+            "dealer": pl.String, "vulnerability": pl.String, "double_dummy_ew": pl.String,
+            "double_dummy_ns": pl.String, "par": pl.String,
+        }, orient="row")
+        out = clean_hand_records(frame)
+        self.assertEqual(out.height, 1)
+        self.assertNotIn("ACBL_double_dummy_ns", out.columns)
+        self.assertNotIn("_no_acbl_dd", out.columns)
+
+    def test_missing_space_after_colon_is_kept(self) -> None:
+        out = self._clean("NS:H6 N4 4S C3 D3", "EW:1H 2N 1S 2C 1D")
+        self.assertEqual(out.height, 1)
+
+    def test_unparsed_par_is_kept(self) -> None:
+        for par in ("Par: ", "Par: ?90 1NT-SW"):
+            frame = pl.DataFrame([(19, self.OLDER, "1107741", "S", "E-W", "EW: C6 D5 H6 S5 N5", "NS: C6 D5 H6 S5 N5", par)],
+                                 schema={"board": pl.Int16, "board_record_string": pl.String, "hand_record_id": pl.String,
+                                         "dealer": pl.String, "vulnerability": pl.String, "double_dummy_ew": pl.String,
+                                         "double_dummy_ns": pl.String, "par": pl.String}, orient="row")
+            self.assertEqual(clean_hand_records(frame).height, 1, par)
+
+    def test_valid_and_malformed_rows_together(self) -> None:
+        rows = [(b, self.OLDER, "1107741", "S", "E-W", ew, ns, "Par: 0")
+                for b, ns, ew in ((19, "NS: C6 D5 H6 S5 N5", "EW: 1C 1D H6 S6 N6"), (3, "NS: 0", "EW: 0"))]
+        frame = pl.DataFrame(rows, schema={
+            "board": pl.Int16, "board_record_string": pl.String, "hand_record_id": pl.String,
+            "dealer": pl.String, "vulnerability": pl.String, "double_dummy_ew": pl.String,
+            "double_dummy_ns": pl.String, "par": pl.String,
+        }, orient="row")
+        out = clean_hand_records(frame)
+        self.assertEqual(sorted(out["Board"].to_list()), [3, 19])
 
     def test_validator(self) -> None:
         t = pl.DataFrame({"x": ["NS: 1/-H D4 H7/6 S4 N5 1C", "NS: -/1N C6 D6 H5 S6 N6/7", "NS: 4/-N C5 D4 S6 N10/6 2H",

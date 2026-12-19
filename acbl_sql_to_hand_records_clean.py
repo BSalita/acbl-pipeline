@@ -259,40 +259,40 @@ def clean_hand_records(hrs_df):
           f"keeping {no_acbl_dd.height} new-form rows, which never have them")
     hrs_df = hrs_df.filter(b1) # drop rows which have empty double dummy or par columns
 
-    # clean double dummy columns. rewrite into standarized form.
-    # todo: cleaning and validations need to be done in previous notebook
+    # ACBL's DD and par strings are checked here and then dropped: nothing downstream uses them
+    # (3a computes DD and par from the deal itself). So a malformed string no longer drops a
+    # valid deal: the row joins the new-form rows, kept without ACBL's DD/par (2026-12-19).
+    # Seen: "0" for DD and par on 240,156 tournament rows (2016 online events), "NS:H6 NT4 ..."
+    # without the space after the colon (1,468 club rows), blank or "?90 1NT-SW" par (tournament).
     dd_cols = ['ACBL_double_dummy_ns','ACBL_double_dummy_ew']
     for d in dd_cols:
         assert hrs_df[d].str.starts_with(d[-2:].upper()+':').all()
-        hrs_df =  hrs_df.with_columns(pl.col(d).str.replace_all('NT','N').str.replace_all(r'  ',' ')) # unsure why str.replace(r'\s+',' ') doesn't remove double spaces.
+        hrs_df =  hrs_df.with_columns(pl.col(d).str.replace_all('NT','N').str.replace_all(r'  ',' ') # unsure why str.replace(r'\s+',' ') doesn't remove double spaces.
+                                      .str.replace(r'^(NS|EW):(\S)', '${1}: ${2}'))
         assert not hrs_df[d].str.contains('NT').any()
-        ok = hrs_df.select(_dd_string_ok(d, d[-2:].upper())).to_series()
-        n_split = hrs_df.select(ok & pl.col(d).str.count_matches(' ').gt(5)).to_series().sum()
-        print(f"Dropping {(~ok).sum()} rows with wrong DD format for {d}; keeping {n_split} rows whose DD has split tokens (1/-H H7/6)")
-        hrs_df = hrs_df.filter(ok)
+    ok = {d: hrs_df.select(_dd_string_ok(d, d[-2:].upper())).to_series() for d in dd_cols}
+    for d in dd_cols:
+        n_split = hrs_df.select(ok[d] & pl.col(d).str.count_matches(' ').gt(5)).to_series().sum()
+        print(f"{(~ok[d]).sum()} rows with wrong DD format for {d}; {n_split} rows whose DD has split tokens (1/-H H7/6)")
     t0 = _timed('DD format', t0)
 
-    # Check DD columns: tokens like S4, 4S, S4/5, 4/5S (plus split tokens 1/-H with H7/6), all strains CDHSN.
-    # The old loop built ACBL_DDmakes from these, but it was an Object column that was never written.
-    for d in dd_cols:
-        bad = hrs_df.filter(~_dd_string_ok(d, d[-2:].upper()))[d].unique()
-        assert bad.len() == 0, f"bad {d} values: {bad.head(10).to_list()}"
-    hrs_df = hrs_df.drop('ACBL_double_dummy_ns') # remove ACBL_double_dummy_ns as it's often wrong.
-    hrs_df = hrs_df.drop('ACBL_double_dummy_ew') # remove ACBL_double_dummy_ew as it's often wrong.
-    t0 = _timed('DD check', t0)
-
-    # Par: parse each unique value and drop rows that don't parse.
-    # The parsed ACBL_Par was an Object column that was never written, so drop the column after filtering.
+    # Par: parse each unique value. The parsed ACBL_Par was an Object column that was never written.
     print("Processing ACBL Par scores...")
     assert hrs_df['ACBL_Par'].str.starts_with('Par: ').all()
     par_counts = hrs_df['ACBL_Par'].value_counts()
     parsed = [_parse_acbl_par(v) for v in par_counts['ACBL_Par']]
     good_pars = [v for v, p in zip(par_counts['ACBL_Par'], parsed) if p is not None]
-    dropped = sum(n for n, p in zip(par_counts['count'], parsed) if p is None)
-    print(f"Dropping {dropped} rows with unparsed ACBL par")
-    if dropped:
-        hrs_df = hrs_df.filter(pl.col('ACBL_Par').is_in(good_pars))
+    par_ok = hrs_df['ACBL_Par'].is_in(good_pars)
+    print(f"{(~par_ok).sum()} rows with unparsed ACBL par")
+    acbl_ok = ok[dd_cols[0]] & ok[dd_cols[1]] & par_ok
+    print(f"Keeping {(~acbl_ok).sum()} rows with a malformed ACBL DD or par string, without ACBL's DD/par")
+    no_acbl_dd = pl.concat([no_acbl_dd, hrs_df.filter(~acbl_ok)])
+    hrs_df = hrs_df.filter(acbl_ok)
+    for d in dd_cols:
+        bad = hrs_df.filter(~_dd_string_ok(d, d[-2:].upper()))[d].unique()
+        assert bad.len() == 0, f"bad {d} values: {bad.head(10).to_list()}"
     print(f"Pass outs count: {sum(n for n, p in zip(par_counts['count'], parsed) if p is not None and p[0] == 0)}")
+    hrs_df = hrs_df.drop(dd_cols) # ACBL's DD is often wrong; 3a recomputes it.
     hrs_df = hrs_df.drop('ACBL_Par')
     no_acbl_dd = no_acbl_dd.drop(['ACBL_double_dummy_ns', 'ACBL_double_dummy_ew', 'ACBL_Par'])
     hrs_df = pl.concat([hrs_df, no_acbl_dd.select(hrs_df.columns)]).drop('_no_acbl_dd')

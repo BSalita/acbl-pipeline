@@ -2,7 +2,7 @@ import unittest
 
 import polars as pl
 
-from acbl_sql_to_hand_records_clean import _parse_acbl_par, clean_hand_records, sort_by_session
+from acbl_sql_to_hand_records_clean import _dd_string_ok, _parse_acbl_par, clean_hand_records, sort_by_session
 
 
 class NewFormHandRecordTests(unittest.TestCase):
@@ -30,6 +30,39 @@ class NewFormHandRecordTests(unittest.TestCase):
     def test_older_form_row_without_dd_is_still_dropped(self) -> None:
         out = self._clean([(19, self.OLDER, "1107741", "S", "E-W", "", "", "")])
         self.assertEqual(out.height, 0)
+
+
+class DDSplitTokenTests(unittest.TestCase):
+    """ACBL writes a strain where one partner makes a contract and the other none twice (1/-H with H7/6).
+    Until 2026-12-19 those rows were dropped: 10% of tournament hand records."""
+
+    OLDER = NewFormHandRecordTests.OLDER
+
+    def _clean(self, ns, ew):
+        frame = pl.DataFrame([(19, self.OLDER, "1107741", "S", "E-W", ew, ns, "Par: 0")], schema={
+            "board": pl.Int16, "board_record_string": pl.String, "hand_record_id": pl.String,
+            "dealer": pl.String, "vulnerability": pl.String, "double_dummy_ew": pl.String,
+            "double_dummy_ns": pl.String, "par": pl.String,
+        }, orient="row")
+        return clean_hand_records(frame)
+
+    def test_split_tokens_are_kept(self) -> None:
+        out = self._clean("NS: 1/-H D4 H7/6 S4 N5 1C", "EW: C6 D5 H6 S5 N5")
+        self.assertEqual(out.height, 1)
+
+    def test_plain_five_tokens_are_kept(self) -> None:
+        out = self._clean("NS: C6 D5 H6 S5 N5", "EW: 1C 1D H6 S6 N6")
+        self.assertEqual(out.height, 1)
+
+    def test_zero_dd_is_still_dropped(self) -> None:
+        out = self._clean("NS: 0", "EW: 0")
+        self.assertEqual(out.height, 0)
+
+    def test_validator(self) -> None:
+        t = pl.DataFrame({"x": ["NS: 1/-H D4 H7/6 S4 N5 1C", "NS: -/1N C6 D6 H5 S6 N6/7", "NS: 4/-N C5 D4 S6 N10/6 2H",
+                                "NS: C6 D5 H6 S5 N5", "NS: 0", "NS: C6 D5 H6 S5", "NS: C6 D5 H6 S5 X5"]})
+        self.assertEqual(t.select(_dd_string_ok("x", "NS")).to_series().to_list(),
+                         [True, True, True, True, False, False, False])
 
 
 class ParParseTests(unittest.TestCase):

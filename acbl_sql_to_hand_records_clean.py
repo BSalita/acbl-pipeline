@@ -88,6 +88,21 @@ def _parse_acbl_par(value: str) -> tuple | None:
 
 # One DD token, e.g. S4, 4S, S4/5 or 4/5S.
 _DD_TOKEN = r'(?:[CDHSN]\d+|\d+[CDHSN]|[CDHSN]\d+/\d+|\d+/\d+[CDHSN])'
+# When one partner makes a contract in a strain and the other makes none, ACBL writes that strain
+# twice: as a level with a dash for the partner who makes nothing (1/-H, -/1N) and as tricks (H7/6).
+# Until 2026-12-19 such rows failed the five-token check and were dropped: 10% of tournament hand
+# records, nearly every board whose partners' DD tricks straddle 6/7 (hand-eval RESULTS.md, section 15).
+_DD_SPLIT_TOKEN = r'(?:\d+/-|-/\d+)[CDHSN]|[CDHSN](?:\d+/-|-/\d+)'
+_DD_ANY_TOKEN = rf'(?:{_DD_TOKEN}|{_DD_SPLIT_TOKEN})'
+
+
+def _dd_string_ok(col: str, prefix: str) -> pl.Expr:
+    """True for an ACBL DD string: the prefix, then 5 to 10 tokens covering all five strains."""
+    c = pl.col(col)
+    tokens_ok = c.str.contains('^' + prefix + ': ' + _DD_ANY_TOKEN + '(?: ' + _DD_ANY_TOKEN + r'){4,9}\n?$')
+    body = c.str.slice(len(prefix) + 2)
+    strains_ok = pl.all_horizontal([body.str.contains(s, literal=True) for s in 'CDHSN'])
+    return (tokens_ok & strains_ok).fill_null(False)
 _RANKS = 'AKQJT98765432'
 _BRS_CHARS = '23456789ACDHJKQST' # each appears 4 times in a valid brs (10 written as T)
 
@@ -251,21 +266,16 @@ def clean_hand_records(hrs_df):
         assert hrs_df[d].str.starts_with(d[-2:].upper()+':').all()
         hrs_df =  hrs_df.with_columns(pl.col(d).str.replace_all('NT','N').str.replace_all(r'  ',' ')) # unsure why str.replace(r'\s+',' ') doesn't remove double spaces.
         assert not hrs_df[d].str.contains('NT').any()
-        b = hrs_df[d].str.count_matches(' ').ne(5) | ~hrs_df[d].str.starts_with(d[-2:].upper()+': ')
-        print(f"Dropping {b.sum()} rows with wrong DD format for {d}")
-        hrs_df = hrs_df.filter(~b)
+        ok = hrs_df.select(_dd_string_ok(d, d[-2:].upper())).to_series()
+        n_split = hrs_df.select(ok & pl.col(d).str.count_matches(' ').gt(5)).to_series().sum()
+        print(f"Dropping {(~ok).sum()} rows with wrong DD format for {d}; keeping {n_split} rows whose DD has split tokens (1/-H H7/6)")
+        hrs_df = hrs_df.filter(ok)
     t0 = _timed('DD format', t0)
 
-    # Check DD columns: 5 tokens like S4, 4S, S4/5, 4/5S, one per strain CDHSN.
+    # Check DD columns: tokens like S4, 4S, S4/5, 4/5S (plus split tokens 1/-H with H7/6), all strains CDHSN.
     # The old loop built ACBL_DDmakes from these, but it was an Object column that was never written.
     for d in dd_cols:
-        dd = hrs_df[d].unique()
-        tokens_ok = dd.str.contains('^' + d[-2:].upper() + ': ' + ' '.join([_DD_TOKEN]*5) + r'\n?$')
-        strains = dd.str.slice(4).str.replace_all(r'[^CDHSN]', '')
-        strains_ok = strains.str.len_chars().eq(5)
-        for s in 'CDHSN':
-            strains_ok = strains_ok & strains.str.contains(s, literal=True)
-        bad = dd.filter(~(tokens_ok & strains_ok))
+        bad = hrs_df.filter(~_dd_string_ok(d, d[-2:].upper()))[d].unique()
         assert bad.len() == 0, f"bad {d} values: {bad.head(10).to_list()}"
     hrs_df = hrs_df.drop('ACBL_double_dummy_ns') # remove ACBL_double_dummy_ns as it's often wrong.
     hrs_df = hrs_df.drop('ACBL_double_dummy_ew') # remove ACBL_double_dummy_ew as it's often wrong.

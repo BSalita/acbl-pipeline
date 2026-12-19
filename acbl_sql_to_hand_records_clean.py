@@ -247,7 +247,8 @@ def clean_hand_records(hrs_df):
     print(f"After validation: {hrs_df.shape}")
     t0 = _timed('validate brs', t0)
 
-    # drop rows which have empty double dummy or par columns. They're probably all SHUFFLE.
+    # drop rows which have empty double dummy or par columns. Not only SHUFFLE: many are
+    # valid older club deals, left out on purpose (2026-12-19; see TODO.md) to avoid days of 3a solving.
     b1 = hrs_df['ACBL_double_dummy_ns'] != ''
     b2 = hrs_df['ACBL_double_dummy_ew'] != ''
     b3 = hrs_df['ACBL_Par'] != ''

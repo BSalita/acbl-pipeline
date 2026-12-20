@@ -40,9 +40,17 @@ echo    ..\postmortem-acbl (SavedModels, Elo parquets)
 echo.
 echo  Approximate end-to-end wall time on the dev box
 echo  (512 GB RAM, 64-core CPU, NVMe E:/F:, RTX 5080, 1.8 TB K: pagefile):
-echo    Cold start (no caches, fresh DD/SD work): ~3.5 days
+echo    From 2a with warm caches (2026-12-19 -^> 12-20, measured): ~18.5 h
+echo      = 2a 2m + 3a 3h12m + 3c 1h58m + 4 27m + 5a 58m + 5b 1h09m + 5v 17s
+echo      + 5c 10h37m. 3a costs ~1h05m with no new deals plus ~9 h per
+echo      million new deals (~31 new deals/s for DD + SD); 3c with every
+echo      block recomputed and the lead cache warm is ~2 h.
+echo    Daily catch-up: 1a-1e minutes to ~2 h (API-bound) + the line above;
+echo      3c recomputes only changed blocks, so it is usually shorter.
+echo    Cold start (no caches, fresh DD/SD work): ~3.5 days on 2026-11 rates
 echo      (~38 h Stage 3a + ~14.5 h Stage 3c, 12h 44m of it first-time lead
-echo      solving + ~11 h Stage 5c + other stages).
+echo      solving + ~11 h Stage 5c + other stages); not re-measured. 3a's
+echo      new-deal solving is about 3x faster since 2026-12, so expect less.
 echo    Latest run 2026-11-12 -^> 11-14 (six weeks of new data, 251K new deals):
 echo      1a 8h18m + 1b 27m + 1c 20m + 1d 3h + 1e 7m + 2a 3m + 2b 16m
 echo      + 3a 8h41m (6h43m of it new DD/SD) + 3b 2m + 3c 6h03m (est. 2h35m
@@ -54,15 +62,17 @@ echo      = 4h43m from the start of 2a to the start of 5c.
 echo    Upgrade run 2026-11-15 -^> 11-16 (SuitC and SD lead columns added, every
 echo      block recomputed, lead cache empty): 3a 1h47m + 3c 14h22m + 4 7m.
 echo      With the lead cache filled, 3c for all blocks is about 2h 10m (estimate).
-echo    Stage 5c current baseline: 10h 59m for all 6 models (2026-11-15 02:32 -^> 13:31).
-echo      club 9h 46m, tournament 1h 12m. Was 45h 31m on 2026-10-06 with
+echo    Stage 5c current baseline: 10h 37m for all 6 models (2026-12-20 02:53 -^> 13:29,
+echo      staged loader): club 8h 18m, tournament 2h 19m. 10h 59m on 2026-11-15
+echo      (club 9h 46m, tournament 1h 12m). Was 45h 31m on 2026-10-06 with
 echo      about 6,000 model inputs (about 2,100 since 2026-10-24).
 echo    Stage 5d shows the prediction charts 5c no longer opens (close windows to finish).
 echo    Empirical bottlenecks per stage are noted as "TIME:" tags below.
 echo    Each step prints its own measured elapsed time as "TIME[step]: ..." lines.
-echo  Latest measured stages: 1a-5v from 2026-11-12 -^> 11-14. 5c from
-echo    the 2026-11-15 retrain. 3a, 3c and 4 with the SuitC and SD lead
-echo    columns from the 2026-11-15 -^> 11-16 upgrade run.
+echo  Latest measured stages: 2a-5c from the 2026-12-19 -^> 12-20 rebuild
+echo    from 2a (2a kept more deals; caches warm; nothing else heavy running).
+echo    1a-1e and 2b-3b from 2026-11-12 -^> 11-14. 3c with an empty lead
+echo    cache from the 2026-11-15 -^> 11-16 upgrade run.
 echo  Model training results history: RESULTS.md (append an entry after each 5c run).
 echo ======================================================================
 echo.
@@ -212,7 +222,10 @@ echo [Stage 2] Cleaning...
 ::         acbl/tournament_results_parquet/{handrecord,session}.parquet
 :: WRITES: acbl/acbl_club_hand_records_cleaned.parquet
 ::         acbl/acbl_tournament_hand_records_cleaned.parquet
-:: TIME:   MEASURED 2026-11-12 20:31-20:33: 155s. Club 135s (21,651,288
+:: TIME:   MEASURED 2026-12-19 19:06-19:08: 107s (club 92s, tournament
+::         15s); 104s at 18:18 the same day. Keeps deals with split or
+::         malformed ACBL DD tokens since c85f3e6/bcc9a16.
+::         MEASURED 2026-11-12 20:31-20:33: 155s. Club 135s (21,651,288
 ::         rows), tournament 15s (2,081,812 rows). Club alone, now written in
 ::         session_id order for 3c: 102s on 2026-11-13; 103s on 2026-11-14,
 ::         the first run to drop identical repeated club rows (24,757 of
@@ -248,7 +261,16 @@ echo [Stage 3] Augmentation...
 ::         acbl/acbl_{club,tournament}_hand_records_augmented.parquet
 ::         acbl/acbl_{club,tournament}_hand_records_augmented_small.parquet
 ::         acbl/acbl_{club,tournament}_hand_records_augmented_narrow.parquet
-:: TIME:   COLD START ~38 h for 747K novel PBNs (batched SD pipeline; CPU-bound).
+:: TIME:   MEASURED 2026-12-19 19:09-22:21 (rerun after the 2a DD-token
+::         fix, DDSS_DLL_PATH = bridge-solver-cpp dds-single.dll): 11534s
+::         (3h 12m). Club 3589s (1h 0m) with almost no new deals: the floor
+::         of a club pass (calculate_sd_expected_values 19m over all rows,
+::         SuitC 46s, the rest reading and writing). Tournament 2h 12m, of it
+::         DD 520s (~465 new deals/s) and SD 7161s (1h 59m, ~34 new deals/s);
+::         everything else ~5m. So: ~1h05m with no new deals, plus ~9 h per
+::         million new deals.
+::         COLD START ~38 h for 747K novel PBNs (2026-11 rate, batched SD
+::         pipeline; CPU-bound); at the 2026-12-19 rate that is ~7 h.
 ::         WARM compute is cache hits, but this step still rewrites the full
 ::         augmented parquets.
 ::         MEASURED 2026-11-12 20:50 -^> 11-13 05:30 with 251,482 new deals:
@@ -318,9 +340,12 @@ if errorlevel 1 goto :error
 ::         acbl/acbl_{club,tournament}_board_results_augmented_blocks. A
 ::         rerun recomputes only blocks whose rows changed; editing this
 ::         script, mlBridgeAugmentLib.py or mlBridgeLib.py recomputes all.
-::         All blocks with the SD lead score (the default since 2026-11-15)
-::         and the lead cache filled: about 2h 10m (estimate: club 1h 13m as
-::         below + 38m DD lead cost, tournament 20m measured).
+::         MEASURED 2026-12-19 22:21 -^> 12-20 00:19, every block recomputed
+::         (new hand records changed every fingerprint), SD lead score on,
+::         lead cache warm: 7059s (1h 58m). Club 5496s (1h 32m), 63 blocks,
+::         of it the DD lead cost ~1 min per large block (no cache) and only
+::         a few SD lead positions to solve; tournament 1564s (26m), 147
+::         blocks. This replaces the earlier 2h 10m estimate.
 ::         MEASURED 2026-11-15 18:50 -^> 11-16 09:12, all blocks, lead cache
 ::         empty, SuitC columns in: 51742s (14h 22m).
 ::           Club 50549s (14h 2m), 73,347,299 rows, 77.3 GB: SD lead score
@@ -376,7 +401,10 @@ echo [Stage 4] Elo ratings...
 :: WRITES: acbl/acbl_{club,tournament}_elo_ratings.parquet
 ::         acbl/acbl_{club,tournament}_player_elo_ratings.parquet  -> elo, postmortem-acbl
 ::         acbl/acbl_{club,tournament}_pair_elo_ratings.parquet    -> elo, postmortem-acbl
-:: TIME:   MEASURED 2026-11-16 09:12-09:19, with the lead, SuitC and club
+:: TIME:   MEASURED 2026-12-20 00:19-00:45: 1599s (27m), joint player
+::         Elo over club + tournament with the K decay of 2026-12-17 and
+::         platinum award dates; nothing else heavy running.
+::         MEASURED 2026-11-16 09:12-09:19, with the lead, SuitC and club
 ::         columns kept: 410s (7m). Club 342s (73.35M rows, 102 columns,
 ::         4.2 GB), tournament 68s (18.98M rows, 89 columns, 1.4 GB).
 ::         MEASURED 2026-11-14 12:10-12:16: 361s (6m). Club 296s
@@ -412,7 +440,11 @@ echo [Stage 5] ML model pipeline...
 ::         (default --no-merge-shards since 2026-08-16: the single-file merge
 ::         took ~12 h for club and made downstream reads SLOWER; consumers
 ::         now scan the shard glob with file-level Date pruning instead)
-:: TIME:   COLD REBUILD OF BOTH MEASURED 2026-11-14 12:16-13:07, nothing
+:: TIME:   COLD REBUILD OF BOTH MEASURED 2026-12-20 00:46-01:44 from empty
+::         shard folders (old ones moved aside), nothing else heavy running:
+::         3469s (58m). Club 2359s (39 min), 96 shards, 99.0 GB; tournament
+::         1109s (18 min), 144 shards, 21.2 GB; row counts equal 3c.
+::         COLD REBUILD OF BOTH MEASURED 2026-11-14 12:16-13:07, nothing
 ::         else running: 3087s (51m).
 ::           club       2207s (37 min). 96 shards, 73,347,299 rows,
 ::                      88.95 GB; the same row count as 3c.
@@ -452,7 +484,10 @@ if errorlevel 1 goto :error
 ::         acbl/acbl_{club,tournament}_pair_elo_ratings.parquet
 :: WRITES: acbl/acbl_{club,tournament}_prediction_data_train_v2.parquet
 ::         acbl/acbl_{club,tournament}_prediction_data_test_v2.parquet
-:: TIME:   MEASURED 2026-11-14 07:38-08:34: 3347s (56m), nothing else
+:: TIME:   MEASURED 2026-12-20 01:44-02:52: 4127s (69m), both sides, from
+::         the fresh 5a shards (tournament shards 19.7 GB); nothing else heavy
+::         running.
+::         MEASURED 2026-11-14 07:38-08:34: 3347s (56m), nothing else
 ::         running:
 ::           club       2329s (39 min). 61,291,826 train + 12,055,473
 ::                      test rows; 57.90 + 9.72 GB. 6,042 columns.
@@ -478,7 +513,8 @@ if errorlevel 1 goto :error
 ::         acbl/acbl_{club,tournament}_{,player_,pair_}elo_ratings.parquet
 ::         acbl/acbl_club_prediction_data_test_v2.parquet
 :: WRITES: (none; exits 1 on any FAIL)
-:: TIME:   MEASURED 2026-11-14: 8s.
+:: TIME:   MEASURED 2026-12-20 02:52-02:53: 17s, 37 of 37 passed.
+::         MEASURED 2026-11-14: 8s.
 ::         That first full run FAILED 2 of 33 checks, both on the club step1
 ::         file: 1,724 rows in 8 sessions of 2026-09 where ACBL's
 ::         tricks_taken holds tricks over book (Result is right), and
@@ -518,7 +554,11 @@ if errorlevel 1 goto :error
 ::         Charts are not shown here (MPLBACKEND=Agg). Use 5d.
 ::         Joint contract/declarer pick (what postmortem-acbl serves):
 ::           acbl_prediction_rank_eval.py --side club|tournament (~3 min).
-:: TIME:   CURRENT BASELINE 10h 59m for all 6 models.
+:: TIME:   CURRENT BASELINE 10h 37m for all 6 models.
+::         MEASURED 2026-12-20 02:53 -^> 13:29 (38,187 s; club 29,859 s =
+::         8h 18m, tournament 8,327 s = 2h 19m) with the staged loader,
+::         nothing else heavy running. Club epochs 4-8 min each.
+::         Accuracies level with the 2026-12-03 models (within 0.002).
 ::         MEASURED 2026-11-15 02:32 -^> 13:31 (TIME[5c] 39,535 s; club
 ::         9h 46m, tournament 1h 12m). Clean run, nothing else running.
 ::         The first run on these files (2026-11-14 14:07 -^> 11-15 00:49,

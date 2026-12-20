@@ -21,6 +21,42 @@ Reading the metrics:
 
 ---
 
+## 2026-12-20 (full retrain after the 2a double-dummy token fix)
+
+Data: rebuilt from step 2a on 2026-12-19 after c85f3e6/bcc9a16, which keep
+hand records whose ACBL double-dummy summary has split or malformed tokens
+(they were dropped before). Tournament board results grew by about 24%; club
+barely changed. No existing result was lost or changed. Step 4 ran the joint
+club + tournament player Elo with the K decay of 2026-12-17. Test cutoff
+2026-01-01, so the test rows differ from the 2026-12-03 models' (new rows in
+them).
+
+| | 2026-12-03 models | 2026-12-20 |
+|---|---|---|
+| Club Declarer_Direction accuracy | 0.6670 | 0.6664 |
+| Club Contract accuracy | 0.4331 | 0.4332 |
+| Club Pct_NS MAE | 0.2583 | 0.2581 |
+| Club section-rank Spearman (model / Elo line) | 0.4807 / 0.4751 | 0.4840 / 0.4781 |
+| Tournament Declarer_Direction accuracy | 0.6571 | 0.6586 |
+| Tournament Contract accuracy | 0.4467 | 0.4461 |
+| Tournament Pct_NS MAE | 0.2504 | 0.2506 |
+| Tournament section-rank Spearman (model / Elo line) | 0.4251 / 0.4217 | 0.4396 / 0.4376 |
+
+Level with the 2026-12-03 models within 0.002 on every accuracy and MAE; the
+section-rank Spearman rose with the Elo line. Published to prod on
+2026-12-20.
+
+### Time (retrain)
+
+10 h 37 m for all 6 models (2026-12-20 02:53 -> 13:29): club 8 h 18 m,
+tournament 2 h 19 m, with the staged shard loader (03b9ff0); nothing else
+heavy running. Club Declarer_Direction epochs took 274 to 502 s (445 to 928 s
+on 2026-12-03). The 2026-12-01 and 2026-12-03 retrains took 13.5 h and 12.6 h.
+The whole rebuild from 2a to the end of 5c took about 18.5 h; per-step times
+are in the TIME tags of `acbl_all.bat`.
+
+---
+
 ## 2026-11-15 (full retrain on the 2026-11-14 data; two training defects fixed)
 
 Data: rebuilt from step 2a on 2026-11-14 with the repeated club hand records

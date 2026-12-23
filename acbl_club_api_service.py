@@ -77,6 +77,7 @@ CLOUDFLARE_HINT = (
 # Cloudflare block does not throw away the listing they just retrieved.
 HANDOFF_TTL_S = 6 * 60 * 60
 HANDOFF_MAX_CHARS = 12_000_000
+HANDOFF_SOURCE = "browser handoff"
 _HANDOFF_URL_RE = re.compile(
     r"^https://my\.acbl\.org/club-results/(?:(?P<kind>my-results|details)/)?(?P<id>\d+)/?$",
     re.IGNORECASE,
@@ -871,18 +872,63 @@ def _session_handoff_marker(session_id: str) -> pathlib.Path:
     return CACHE_DIR / "_handoff" / f"{session_id}.session"
 
 
+def _session_handoff_copy(session_id: str) -> pathlib.Path:
+    """A session page from a user's browser, kept apart from the files we got from ACBL ourselves."""
+    return CACHE_DIR / "_handoff" / f"{session_id}.data.json"
+
+
 def _fresh_session_handoff_path(session_id: str) -> Optional[pathlib.Path]:
-    marker = _session_handoff_marker(session_id)
-    if not _handoff_is_fresh(marker):
+    """The file to use for a session whose page was handed over lately: our own one if we have it."""
+    if not str(session_id).isdigit() or not _handoff_is_fresh(_session_handoff_marker(session_id)):
         return None
-    try:
-        club_id = marker.read_text(encoding="utf-8").strip()
-    except OSError:
+    own = find_session_cache(session_id)
+    if own is not None:
+        return own
+    copy = _session_handoff_copy(session_id)
+    return copy if _handoff_is_fresh(copy) else None
+
+
+def _handoff_postmortem_file(session_id: str, player_id: str) -> pathlib.Path:
+    """Where a postmortem built from a handed-over page is kept, for as long as that page is used."""
+    return CACHE_DIR / "_handoff" / _postmortem_cache_file(session_id, player_id).name
+
+
+def _usable_handoff_postmortem(session_id: str, player_id: str) -> Optional[pathlib.Path]:
+    copy = _session_handoff_copy(session_id)
+    if _fresh_session_handoff_path(session_id) != copy:
         return None
-    if not club_id:
+    built = _handoff_postmortem_file(session_id, player_id)
+    # A page that was sent again replaces what was built from the one before.
+    return built if built.is_file() and built.stat().st_mtime >= copy.stat().st_mtime else None
+
+
+def _drop_old_handoffs() -> None:
+    """Handed-over sessions and what was built from them, once their time is over."""
+    for pattern in ("*.data.json", "*.parquet"):
+        for path in (CACHE_DIR / "_handoff").glob(pattern):
+            if not _handoff_is_fresh(path):
+                path.unlink(missing_ok=True)
+
+
+def _own_listing(path: pathlib.Path) -> Any:
+    """A saved game list; None when there is none or when it came from a handed-over page."""
+    if not path.is_file():
         return None
-    path = CACHE_DIR / club_id / "details" / f"{session_id}.data.json"
-    return path if path.is_file() else None
+    payload = _load_json(path)
+    return None if isinstance(payload, dict) and payload.get("handoff") else payload
+
+
+def _with_handed_rows(
+    handed: List[Dict[str, Any]], history: List[Dict[str, Any]], listing: pathlib.Path
+) -> List[Dict[str, Any]]:
+    """A handed-over list adds games; it never changes one we have, in the history or in our own saved list."""
+    saved = _own_listing(listing) or []
+    saved = (saved.get("games") or []) if isinstance(saved, dict) else saved
+    for row in saved:
+        row["listing_source"] = "cached game-list JSON (originally web)"
+    known = _merge_game_rows(history, saved)
+    ids = {str(row.get("session_id")) for row in known}
+    return [row for row in handed if str(row.get("session_id")) not in ids] + known
 
 
 def html_is_cloudflare_challenge(html: str) -> bool:
@@ -961,8 +1007,14 @@ def _club_games_from_handoff(
         return None
     for row in live_rows:
         row["listing_source"] = "browser handoff"
+    listing = CACHE_DIR / str(club_id) / f"{club_id}.games.json"
+    own = _own_listing(listing) or {}
+    if own.get("info"):
+        info = own["info"]
+    elif parquet_rows:
+        info = {"club_id": str(club_id), "club_name": parquet_rows[0].get("club_name")}
     rows = _filter_games_by_date(
-        _merge_game_rows(live_rows, parquet_rows), start_date, end_date
+        _with_handed_rows(live_rows, parquet_rows, listing), start_date, end_date
     )
     return rows_to_table(
         rows,
@@ -989,7 +1041,7 @@ def _player_games_from_handoff(
     live_rows = parse_player_games_html(html, player_id)
     if not live_rows:
         return None
-    rows = _merge_game_rows(live_rows, parquet_rows)
+    rows = _with_handed_rows(live_rows, parquet_rows, CACHE_DIR / "_players" / f"{player_id}.games.json")
     return rows_to_table(
         rows,
         limit=cap,
@@ -1039,10 +1091,6 @@ def _ingest_club_handoff(club_id: str, url: str, html: str) -> Dict[str, Any]:
     path = _club_handoff_path(club_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(html, encoding="utf-8")
-    _save_json(
-        CACHE_DIR / club_id / f"{club_id}.games.json",
-        {"info": info, "games": rows, "complete": False, "handoff": True},
-    )
     name = info.get("club_name") or club_id
     return {
         "ok": True,
@@ -1066,10 +1114,6 @@ def _ingest_player_handoff(player_id: str, url: str, html: str) -> Dict[str, Any
     path = _player_handoff_path(player_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(html, encoding="utf-8")
-    _save_json(
-        CACHE_DIR / "_players" / f"{player_id}.games.json",
-        {"games": rows, "complete": False, "handoff": True},
-    )
     return {
         "ok": True,
         "kind": "player",
@@ -1090,12 +1134,31 @@ def _ingest_session_handoff(session_id: str, url: str, html: str) -> Dict[str, A
             status_code=422,
             hint="Send the page after the board results are visible.",
         )
-    club_id = str(data.get("club_id_number") or data.get("club_id") or "unknown")
-    path = CACHE_DIR / club_id / "details" / f"{session_id}.data.json"
-    _save_json(path, data)
+    # Every ACBL page has both numbers.
+    club_id = str(data.get("club_id_number") or data.get("club_id") or "")
+    if str(data.get("id") or "") != session_id or not re.fullmatch(r"[0-9]{1,12}", club_id):
+        raise ClubApiError(
+            f"The page does not hold the results of session {session_id}",
+            status_code=422,
+            hint="Send the page of that session, after the board results are visible.",
+        )
     marker = _session_handoff_marker(session_id)
     marker.parent.mkdir(parents=True, exist_ok=True)
+    _drop_old_handoffs()
+    known = find_session_cache(session_id) is not None or _historical_augmented_parquet(session_id) is not None
+    if not known:
+        _save_json(_session_handoff_copy(session_id), data)
     marker.write_text(club_id, encoding="utf-8")
+    if known:
+        return {
+            "ok": True,
+            "kind": "session",
+            "url": url,
+            "id": session_id,
+            "club_id": club_id,
+            "rows": 1,
+            "message": f"Session {session_id} is saved already. Ask again to use it.",
+        }
     label = data.get("event_name") or data.get("name") or session_id
     return {
         "ok": True,
@@ -1439,8 +1502,8 @@ def club_games(
         complete = True  # full history through the last stage-1b run
         fetched_at = _parquet_updated_iso()
     elif not refresh:
-        if games_cache.is_file():
-            payload = _load_json(games_cache)
+        payload = _own_listing(games_cache)
+        if payload is not None:
             info = payload.get("info") or info
             rows = payload.get("games") or []
             for row in rows:
@@ -1619,8 +1682,8 @@ def player_games(
         complete = True  # full history through the last stage-1b run
         fetched_at = _parquet_updated_iso()
     elif not refresh:
-        if cache_file.is_file():
-            payload = _load_json(cache_file)
+        payload = _own_listing(cache_file)
+        if payload is not None:
             if isinstance(payload, dict):
                 rows = payload.get("games") or []
                 complete = bool(payload.get("complete"))
@@ -1787,7 +1850,9 @@ def session_raw_with_source(
 ) -> Tuple[Dict[str, Any], str]:
     """Raw session JSON plus a human-readable provenance label."""
     data, cached, path = _fetch_session_json(session_id, refresh=refresh)
-    if not cached:
+    if path == _session_handoff_copy(session_id):
+        source = HANDOFF_SOURCE
+    elif not cached:
         source = "downloaded from ACBL web"
     elif path.is_relative_to(ARCHIVE_CACHE_DIR):
         source = "archive JSON data file"
@@ -2452,7 +2517,13 @@ def session_augmented_parquet(
             status_code=404,
             hint="Pass player_id so the API can build and cache a recent session.",
         )
-    cache_file = _postmortem_cache_file(sid, pid)
+    own_file = _postmortem_cache_file(sid, pid)
+
+    def stored_file() -> pathlib.Path:
+        """Ours first, then one built from a handed-over page that is still in use."""
+        return own_file if own_file.is_file() else _usable_handoff_postmortem(sid, pid) or own_file
+
+    cache_file = stored_file()
     if cache_file.is_file() and not refresh:
         cached = _validated_postmortem_cache(cache_file, pid, sid)
         if cached is not None:
@@ -2477,6 +2548,7 @@ def session_augmented_parquet(
         )
 
     with _POSTMORTEM_BUILD_LOCK:
+        cache_file = stored_file()
         if cache_file.is_file() and not refresh:
             cached = _validated_postmortem_cache(cache_file, pid, sid)
             if cached is not None:
@@ -2498,6 +2570,7 @@ def session_augmented_parquet(
                     single_dummy_sample_count=SINGLE_DUMMY_SAMPLE_COUNT,
                 )
                 live_source = raw_meta.get("source")
+                cache_file = own_file if live_source != HANDOFF_SOURCE else _handoff_postmortem_file(sid, pid)
             else:
                 listing = _cached_tournament_listing(pid, sid)
                 if listing is not None:
@@ -3403,7 +3476,9 @@ def session_dataframes(
             if len(_SESSION_DF_CACHE) >= _SESSION_DF_MAX:
                 _SESSION_DF_CACHE.pop(next(iter(_SESSION_DF_CACHE)))
             _SESSION_DF_CACHE[key] = dfs
-    if not cached:
+    if path == _session_handoff_copy(session_id):
+        session_source = HANDOFF_SOURCE
+    elif not cached:
         session_source = "live"
     elif ARCHIVE_CACHE_DIR.is_dir() and str(path).startswith(str(ARCHIVE_CACHE_DIR)):
         session_source = "archive"

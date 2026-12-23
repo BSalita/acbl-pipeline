@@ -1,4 +1,5 @@
 import datetime
+import inspect
 import pathlib
 import tempfile
 import unittest
@@ -262,6 +263,16 @@ class RatingFilesTests(unittest.TestCase):
         a_rows = got.filter(pl.concat(inputs)["Declarer_ID"] == "a")["Declarer_Rating"].to_list()
         self.assertEqual(len(set(a_rows)), 1)
         self.assertAlmostEqual(a_rows[0], (1 + 0 - 2 + 1 + 3) / 5, places=6)
+
+
+
+class RatingCodeTests(unittest.TestCase):
+    def test_this_step_does_not_use_the_elo_code(self) -> None:
+        # mlBridgeEloLib is left out of _code_fingerprint, so that an edit to it does not
+        # recompute every block. If this step ever turns the ratings on, add it there.
+        default = inspect.signature(mlBridgeAugmentLib.AllBoardResultsAugmentations).parameters["incorporate_elo_ratings"].default
+        self.assertIs(default, False)
+        self.assertNotIn("incorporate_elo_ratings", inspect.getsource(step2))
 
 
 if __name__ == "__main__":

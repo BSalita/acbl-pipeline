@@ -29,6 +29,9 @@ left out of the shards and computed over all blocks when the final file is assem
 The final parquet copies the shards' row groups byte for byte and appends the rating
 columns to each row group.
 
+Opening leads: the double-dummy tricks of every lead position solved so far are kept in
+acbl_club_dd_lead_cache/ (13 counts a position), so a recompute solves only new ones.
+
 Previous steps:
     acbl_sql_to_hand_records_clean.py
     acbl_hand_records_augment.py
@@ -660,7 +663,7 @@ def _shard_ok(entry: dict, cache_dir: pathlib.Path, fingerprint: str) -> bool:
         return False
 
 
-def _augment_block(side: str, part_brs_df: pl.DataFrame, hrs_df: pl.DataFrame, label: str, sd_lead=None) -> pl.DataFrame:
+def _augment_block(side: str, part_brs_df: pl.DataFrame, hrs_df: pl.DataFrame, label: str, sd_lead=None, dd_lead=None) -> pl.DataFrame:
     """Join one block of step1 rows to its hand records and augment; returns None if the join is empty.
 
     Rows keep the order of part_brs_df. The result still holds RATING_COLS as averages
@@ -672,9 +675,10 @@ def _augment_block(side: str, part_brs_df: pl.DataFrame, hrs_df: pl.DataFrame, l
         assert part_brs_df.select('^.*_right$').is_empty(), part_brs_df.select('^.*_right$')
     if part_brs_df.is_empty():
         return None
-    part_brs_df = mlBridgeAugmentLib.AllBoardResultsAugmentations(part_brs_df, sd_lead=sd_lead).perform_all_board_results_augmentations()
-    if sd_lead is not None:
-        sd_lead.flush()  # keep solved positions even if a later block fails
+    part_brs_df = mlBridgeAugmentLib.AllBoardResultsAugmentations(part_brs_df, sd_lead=sd_lead, dd_lead=dd_lead).perform_all_board_results_augmentations()
+    for lead_cache in (sd_lead, dd_lead):
+        if lead_cache is not None:
+            lead_cache.flush()  # keep solved positions even if a later block fails
     non_object_columns = [col for col, dtype in zip(part_brs_df.columns, part_brs_df.dtypes) if dtype != pl.Object]
     part_brs_df = part_brs_df.select(non_object_columns)
     if side == 'club':
@@ -744,7 +748,7 @@ def _write_rating_files(cache_dir: pathlib.Path, entries: list) -> list:
     return side_files
 
 
-def _augment_by_block(side: str, brs_df: pl.DataFrame, hrs_file: pathlib.Path, out_file: pathlib.Path, rebuild_all: bool, sd_lead=None):
+def _augment_by_block(side: str, brs_df: pl.DataFrame, hrs_file: pathlib.Path, out_file: pathlib.Path, rebuild_all: bool, sd_lead=None, dd_lead=None):
     cache_dir = out_file.with_name(out_file.stem + '_blocks')
     cache_dir.mkdir(parents=True, exist_ok=True)
     manifest_file = cache_dir / 'manifest.json'
@@ -798,7 +802,7 @@ def _augment_by_block(side: str, brs_df: pl.DataFrame, hrs_file: pathlib.Path, o
         part_brs_df = brs_df.slice(*brs_at)
         hrs_df = hrs_lf.slice(*hrs_at).collect() if all_hrs_df is None else all_hrs_df.slice(*hrs_at)
         print(f"\nBlock {n} of {len(plan)}, {label}: {part_brs_df.height} step1 rows, {hrs_df.height} hand records")
-        part_brs_df = _augment_block(side, part_brs_df, hrs_df, label, sd_lead)
+        part_brs_df = _augment_block(side, part_brs_df, hrs_df, label, sd_lead, dd_lead)
         del hrs_df
         shard_name = f'{_block_name(lo)}.parquet'
         inputs_name = f'{_block_name(lo)}.ratings_in.parquet'
@@ -894,6 +898,10 @@ def augment_board_results_step2(club_or_tournament, data_path=None, recent_path=
             sd_lead_samples, sd_lead_mode, data_path / f'acbl_{club_or_tournament}_sd_lead_cache')
         print(f"SD lead score on: {sd_lead_samples} samples, {sd_lead_mode} mode, cache {sd_lead.directory}")
 
+    # Double-dummy tricks of every opening lead solved so far. They change no result, so
+    # they are not in the fingerprint; --rebuild-all uses them too.
+    dd_lead = mlBridgeAugmentLib.DDLeadCache(data_path / f'acbl_{club_or_tournament}_dd_lead_cache')
+
     # Load step 1 augmented board results
     acbl_board_results_step1_filename = f'acbl_{club_or_tournament}_board_results_augmented_step1.parquet'
     acbl_board_results_step1_file = data_path.joinpath(acbl_board_results_step1_filename)
@@ -930,7 +938,7 @@ def augment_board_results_step2(club_or_tournament, data_path=None, recent_path=
         raise ValueError(f"Invalid club_or_tournament: {club_or_tournament}")
     #hrs_df = hrs_df.with_columns(pl.col('hand_record_id').cast(pl.Int64)) # todo: temp until previous step is corrected. issue is 'SHUFFLE' in hand_record_id for session.
     # Hand records are read inside: club one block of sessions at a time, tournament once.
-    _augment_by_block(club_or_tournament, brs_df, acbl_hand_records_augmented_file, acbl_board_results_augmented_file, rebuild_all, sd_lead)
+    _augment_by_block(club_or_tournament, brs_df, acbl_hand_records_augmented_file, acbl_board_results_augmented_file, rebuild_all, sd_lead, dd_lead)
 
     if club_or_tournament == "club":
         from acbl_recent_update import augmented_max_date, prune_recent

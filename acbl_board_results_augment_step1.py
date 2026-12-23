@@ -52,14 +52,18 @@ acblPath = rootPath.joinpath('acbl')
 
 
 def normalize_contracts(brs_df: pl.DataFrame) -> pl.DataFrame:
-    """Normalize raw contracts ('4 S x', '4SX', '3 NT') to BidLvl/BidSuit/Dbl and e.g. '4SXN'."""
+    """Normalize raw contracts ('4 S x', '4SX', '3 NT') to BidLvl/BidSuit/Dbl and e.g. '4SXN'.
+
+    A contract that is not PASS and not a level 1-7 with a strain gets a null BidSuit; the caller
+    drops it (one club result says '8 C').
+    """
     brs_df = brs_df.with_columns(
         pl.col('Contract').str.replace_all(' ', '').str.to_uppercase().str.replace('NT', 'N'),
     )
     brs_df = brs_df.with_columns([
-        pl.col('Contract').str.extract(r'^(\d)').alias('BidLvl'),
-        pl.col('Contract').str.extract(r'^\d([CDHSN])').alias('BidSuit'),
-        pl.col('Contract').str.extract(r'^\d[CDHSN](X*)').alias('Dbl')
+        pl.col('Contract').str.extract(r'^([1-7])').alias('BidLvl'),
+        pl.col('Contract').str.extract(r'^[1-7]([CDHSN])').alias('BidSuit'),
+        pl.col('Contract').str.extract(r'^[1-7][CDHSN](X*)').alias('Dbl')
     ])
     brs_df = brs_df.with_columns(
         pl.when(pl.col('Contract') == 'PASS')
@@ -94,6 +98,18 @@ def typed_club_results(brs_df: pl.DataFrame) -> pl.DataFrame:
         pl.when(possible).then(result).alias('Result'),
         pl.when(possible).then(tricks).alias('Tricks'),
     ).drop('result', 'tricks_taken')
+
+
+def small_numbers(brs_df: pl.DataFrame, columns: list) -> pl.DataFrame:
+    """Text columns as UInt8; a value that is not a number from 0 to 255 becomes null.
+
+    Three results of one-winner games have a round number such as 227744, and one such value
+    used to stop the step. Null is what most rows already hold.
+    """
+    out = brs_df.with_columns(pl.col(c).cast(pl.UInt8, strict=False) for c in columns)
+    for c in columns:
+        print(f"{c}: {out[c].null_count() - brs_df[c].null_count()} impossible values nulled")
+    return out
 
 
 def tricks_as_total(brs_df: pl.DataFrame) -> pl.DataFrame:
@@ -250,9 +266,8 @@ def augment_board_results_step1(club_or_tournament):
             #pl.col('Declarer_Direction').cast(pl.Categorical),
             #pl.col('BidSuit').cast(pl.Categorical),
             #pl.col('Dbl').cast(pl.Categorical),
-            pl.col('Round').cast(pl.UInt8),
-            pl.col('Table').cast(pl.UInt8),
         )
+        brs_df = small_numbers(brs_df, ['Round', 'Table'])
     elif club_or_tournament == 'tournament':
         brs_df = brs_df.with_columns(
             pl.col('Date').str.strptime(pl.Date, '%Y-%m-%d'), # %H:%M:%S')) # should Date be pl.Date or pl.String?

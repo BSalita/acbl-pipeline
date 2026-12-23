@@ -3,7 +3,13 @@ import unittest
 
 import polars as pl
 
-from acbl_sql_to_board_results_clean import drop_out_of_range_pct, get_club_schemas, pair_id_list
+from acbl_sql_to_board_results_clean import (
+    attach_pair_summary_ids,
+    drop_out_of_range_pct,
+    get_club_schemas,
+    pair_id_list,
+    pair_summary_seats,
+)
 
 
 class PairIdListTests(unittest.TestCase):
@@ -54,6 +60,39 @@ class ClubPlayersSqlTests(unittest.TestCase):
         )
         numbers = [row[2] for row in con.execute(sql_selects_d["players"] + " ORDER BY id")]
         self.assertEqual(numbers, [2663279, None, None])
+
+
+class OneWinnerSectionTests(unittest.TestCase):
+    # Section 1: two winners. 2: one winner. 3: one winner, number 1 twice. 4: individual game.
+    PAIRS = pl.DataFrame({
+        "pair_summary_id": [11, 12, 21, 22, 23, 31, 32, 33, 41, 42],
+        "section_id": [1, 1, 2, 2, 2, 3, 3, 3, 4, 4],
+        "pair_number": [1, 1, 1, 2, 3, 1, 1, 2, 1, 2],
+        "direction": ["NS", "EW", None, None, None, None, None, None, None, None],
+    })
+    PLAYERS = pl.DataFrame({"pair_summary_id": [11, 12, 21, 22, 23, 31, 32, 33] * 2 + [41, 42]})
+
+    def attach(self, rows):
+        brs = pl.DataFrame(rows, schema=["section_id", "ns_pair", "ew_pair"], orient="row").with_row_index("row")
+        return attach_pair_summary_ids(brs, *pair_summary_seats(self.PAIRS, self.PLAYERS))
+
+    def test_a_pair_without_direction_sits_either_way(self):
+        out = self.attach([(2, 1, 2), (1, 1, 1), (2, 3, 1), (2, 2, 3)])
+        self.assertEqual(out["row"].to_list(), [0, 1, 2, 3])
+        self.assertEqual(out["ns_pair_summary_id"].to_list(), [21, 11, 23, 22])
+        self.assertEqual(out["ew_pair_summary_id"].to_list(), [22, 12, 21, 23])
+
+    def test_unplaceable_rows_are_left_out_and_shift_nothing(self):
+        # Repeated number, individual game, unknown pair, a pair against itself; the last row is good.
+        out = self.attach([(3, 1, 2), (3, 2, 1), (4, 1, 2), (2, 9, 1), (2, 1, 1), (2, 3, 2)])
+        self.assertEqual(out["row"].to_list(), [5])
+        self.assertEqual(out.row(0, named=True)["ns_pair_summary_id"], 23)
+
+    def test_a_repeated_key_stops_the_run(self):
+        ns, ew = pair_summary_seats(self.PAIRS, self.PLAYERS)
+        brs = pl.DataFrame({"section_id": [2], "ns_pair": [1], "ew_pair": [2]})
+        with self.assertRaises(pl.exceptions.ComputeError):
+            attach_pair_summary_ids(brs, pl.concat([ns, ns]), ew)
 
 
 class DropOutOfRangePctTests(unittest.TestCase):

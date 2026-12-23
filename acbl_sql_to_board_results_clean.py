@@ -90,6 +90,54 @@ def drop_out_of_range_pct(df: pl.DataFrame, label: str) -> pl.DataFrame:
     return kept
 
 
+def pair_summary_seats(pair_summaries: pl.DataFrame, players: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """(N-S lookup, E-W lookup): section_id, pair_number -> pair_summary_id.
+
+    ACBL gives the pairs of a one-winner (Howell) game no direction: a pair sits N-S on some
+    boards and E-W on others, and its number alone identifies it. Such a pair is in both lookups.
+    Until 2026-12 these games were dropped here: 33.4 million results with clean deals.
+
+    Left out are sections without directions that repeat a pair number (397 of 457,759 on
+    2026-12-23: the number does not say which pair sat there) and entries without a direction that
+    are not two players (individual games have one player per entry). Each key is unique in each
+    lookup, as attach_pair_summary_ids requires.
+    """
+    key = ['section_id', 'pair_number']
+    two_players = players.group_by('pair_summary_id').len().filter(pl.col('len') == 2)
+    either = (
+        pair_summaries.filter(pl.col('direction').is_null())
+        .filter(pl.struct(key).is_unique().all().over('section_id'))
+        .join(two_players, on='pair_summary_id', how='semi')
+    )
+    print(f"One-winner sections: {either['section_id'].n_unique():,} kept, "
+          f"{pair_summaries.filter(pl.col('direction').is_null())['section_id'].n_unique() - either['section_id'].n_unique():,} left out")
+    ns, ew = (
+        pl.concat([pair_summaries.filter(pl.col('direction') == direction), either]).select(*key, 'pair_summary_id')
+        for direction in ('NS', 'EW')
+    )
+    return ns, ew
+
+
+def attach_pair_summary_ids(brs_df: pl.DataFrame, ns: pl.DataFrame, ew: pl.DataFrame) -> pl.DataFrame:
+    """Add ns_pair_summary_id and ew_pair_summary_id, and keep the rows where both pairs are known.
+
+    The ids are looked up on two narrow frames and added by row position, so a lookup must give
+    exactly one row per result, in order: validate stops the run if a key repeats.
+    """
+    def ids(pair_col: str, lookup: pl.DataFrame) -> pl.Series:
+        return brs_df.select('section_id', pair_col).join(
+            lookup, left_on=['section_id', pair_col], right_on=['section_id', 'pair_number'],
+            how='left', validate='m:1', maintain_order='left',
+        )['pair_summary_id']
+
+    out = brs_df.with_columns(
+        ids('ns_pair', ns).alias('ns_pair_summary_id'),
+        ids('ew_pair', ew).alias('ew_pair_summary_id'),
+    )
+    # A pair cannot play against itself (48 results of one-winner games on 2026-12-23).
+    return out.filter(pl.col('ns_pair_summary_id') != pl.col('ew_pair_summary_id'))
+
+
 def get_club_schemas():
     """Return SQL selects and schemas for club data."""
     sql_selects_d = {
@@ -332,43 +380,26 @@ def club_board_results_clean():
     print("Joining pair summaries...")
     pair_summaries = dfs_adbc['pair_summaries']
     
-    pairs_ns_df = br_b_sections_sessions_events_df[['section_id', 'ns_pair']].join(
-        pair_summaries.filter(pl.col('direction').eq('NS')),
-        left_on=('section_id', 'ns_pair'),
-        right_on=('section_id', 'pair_number'),
-        how='left'
+    br_b_sections_sessions_events_df = attach_pair_summary_ids(
+        br_b_sections_sessions_events_df, *pair_summary_seats(pair_summaries, dfs_adbc['players'])
     )
-    
-    pairs_ew_df = br_b_sections_sessions_events_df[['section_id', 'ew_pair']].join(
-        pair_summaries.filter(pl.col('direction').eq('EW')),
-        left_on=('section_id', 'ew_pair'),
-        right_on=('section_id', 'pair_number'),
-        how='left'
-    )
-    
-    br_b_sections_sessions_events_df = br_b_sections_sessions_events_df.with_columns(
-        pairs_ns_df['pair_summary_id'].alias('ns_pair_summary_id'),
-        pairs_ew_df['pair_summary_id'].alias('ew_pair_summary_id')
-    )
-    
-    br_b_sections_sessions_events_df = br_b_sections_sessions_events_df.drop_nulls(['ns_pair_summary_id', 'ew_pair_summary_id'])
-    print(f"After filtering nulls: {br_b_sections_sessions_events_df.shape}")
-    
-    del pair_summaries, pairs_ns_df, pairs_ew_df
-    
+    print(f"After dropping results without two known pairs: {br_b_sections_sessions_events_df.shape}")
+
+    del pair_summaries
+
     # Join player data
     print("Joining player data...")
     psid_ns = br_b_sections_sessions_events_df[['ns_pair_summary_id']].join(
         players_ns, 
         left_on='ns_pair_summary_id', 
         right_on='pair_summary_id', 
-        how='left'
+        how='left', validate='m:1', maintain_order='left'
     )
     psid_ew = br_b_sections_sessions_events_df[['ew_pair_summary_id']].join(
         players_ew, 
         left_on='ew_pair_summary_id', 
         right_on='pair_summary_id', 
-        how='left'
+        how='left', validate='m:1', maintain_order='left'
     )
     
     psid_ns = psid_ns.drop(['ns_pair_summary_id'])

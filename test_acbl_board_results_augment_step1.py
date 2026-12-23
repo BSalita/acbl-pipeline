@@ -2,7 +2,7 @@ import unittest
 
 import polars as pl
 
-from acbl_board_results_augment_step1 import normalize_contracts, tricks_as_total, typed_club_results
+from acbl_board_results_augment_step1 import normalize_contracts, small_numbers, tricks_as_total, typed_club_results
 
 
 class NormalizeContractsTests(unittest.TestCase):
@@ -19,6 +19,12 @@ class NormalizeContractsTests(unittest.TestCase):
         )
         self.assertEqual(out["Dbl"].to_list(), ["X", "XX", "", "X", "", None])
         self.assertEqual(out["BidLvl"].to_list(), [5, 4, 3, 4, 2, 0])
+
+    def test_a_level_that_does_not_exist_gives_no_strain(self) -> None:
+        frame = pl.DataFrame({"Contract": ["8 C", "0 S", "7 NT", "PASS"], "Declarer_Direction": ["N", "S", "E", "W"]})
+        out = normalize_contracts(frame)
+        self.assertEqual(out["BidSuit"].to_list(), [None, None, "N", None])
+        self.assertEqual(out["Contract"].to_list(), [None, None, "7NE", "PASS"])
 
 
 class TypedClubResultsTests(unittest.TestCase):
@@ -49,6 +55,15 @@ class TypedClubResultsTests(unittest.TestCase):
         self.assertEqual(out["Tricks"].to_list(), [None, None, None, None, 9, 0, 13, 7])
         self.assertEqual(out.schema["Result"], pl.Int8)
         self.assertEqual(out.schema["Tricks"], pl.UInt8)
+
+
+class SmallNumbersTests(unittest.TestCase):
+    def test_an_impossible_round_becomes_null(self) -> None:
+        frame = pl.DataFrame({"Round": ["3", "227744", None], "Table": ["1", "2", "3"]})
+        out = small_numbers(frame, ["Round", "Table"])
+        self.assertEqual(out["Round"].to_list(), [3, None, None])
+        self.assertEqual(out["Table"].to_list(), [1, 2, 3])
+        self.assertEqual(out.schema["Round"], pl.UInt8)
 
 
 class TricksAsTotalTests(unittest.TestCase):

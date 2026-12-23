@@ -253,7 +253,8 @@ def augment_hand_records(club_or_tournament='club', acbl_path=None, force=False,
                 hrs_cache_df,
                 sd_productions=10,
                 max_dd_adds=None,
-                max_sd_adds=max_sd_adds
+                max_sd_adds=max_sd_adds,
+                keep_ev_products=False,
             )
             _, hrs_cache_df = hand_record_augmenter.perform_all_hand_record_augmentations()
 
@@ -267,7 +268,7 @@ def augment_hand_records(club_or_tournament='club', acbl_path=None, force=False,
     loaded_cache_df = hrs_cache_df
     side_pbns = hrs_df.select('PBN')
     input_unordered = _hash_rows(hrs_df, ordered=False)
-    all_augmentations = mlBridgeAugmentLib.AllHandRecordAugmentations(hrs_df,hrs_cache_df,sd_productions=PARAMS['sd_productions'],max_dd_adds=PARAMS['max_dd_adds'],max_sd_adds=PARAMS['max_sd_adds'],cache_file_path=acbl_club_hand_records_cache_df_file,suitc=suitc_cache)
+    all_augmentations = mlBridgeAugmentLib.AllHandRecordAugmentations(hrs_df,hrs_cache_df,sd_productions=PARAMS['sd_productions'],max_dd_adds=PARAMS['max_dd_adds'],max_sd_adds=PARAMS['max_sd_adds'],cache_file_path=acbl_club_hand_records_cache_df_file,suitc=suitc_cache,keep_ev_products=False)
     hrs_df, hrs_cache_df = all_augmentations.perform_all_hand_record_augmentations()
 
     assert hrs_df['PBN'].null_count() == 0, hrs_df['PBN'].null_count()

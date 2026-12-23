@@ -258,7 +258,7 @@ def augment_hand_records(club_or_tournament='club', acbl_path=None, force=False,
             _, hrs_cache_df = hand_record_augmenter.perform_all_hand_record_augmentations()
 
         # Save cache between batches
-        hrs_cache_df.write_parquet(acbl_club_hand_records_cache_df_file)
+        mlBridgeAugmentLib.write_parquet_atomic(hrs_cache_df, acbl_club_hand_records_cache_df_file)
         print(f"Batch {i//max_sd_adds + 1} of {len(hrs_df)//max_sd_adds} completed")
         print(f"Saved {acbl_club_hand_records_cache_df_filename}: shape:{hrs_cache_df.shape} size:{acbl_club_hand_records_cache_df_file.stat().st_size}")
 
@@ -284,7 +284,7 @@ def augment_hand_records(club_or_tournament='club', acbl_path=None, force=False,
     if hrs_cache_df is loaded_cache_df:
         print(f"{acbl_club_hand_records_cache_df_filename} unchanged: not rewritten")
     else:
-        hrs_cache_df.write_parquet(acbl_club_hand_records_cache_df_file)
+        mlBridgeAugmentLib.write_parquet_atomic(hrs_cache_df, acbl_club_hand_records_cache_df_file)
         print(f"Saved {acbl_club_hand_records_cache_df_filename}: shape:{hrs_cache_df.shape} size:{acbl_club_hand_records_cache_df_file.stat().st_size}")
     del loaded_cache_df
     t = time.time()

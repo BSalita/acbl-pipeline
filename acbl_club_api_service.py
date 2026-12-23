@@ -30,7 +30,6 @@ from datetime import date, datetime
 from difflib import SequenceMatcher
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-import duckdb
 import pandas as pd
 import polars as pl
 import requests
@@ -60,6 +59,7 @@ from mlBridge.mlBridgeAcblPostmortemLib import (  # noqa: E402
     build_tournament_postmortem,
 )
 
+from mlBridge.mlBridgeApiCommon import run_duckdb_sql  # noqa: E402
 from acbl_results_columns import postmortem_view, session_view  # noqa: E402
 
 ACBL_ORIGIN = "https://my.acbl.org"
@@ -3047,15 +3047,12 @@ def postmortem_sql(
     query = _postmortem_sql_macros(sql.strip().rstrip(";"), meta)
     if "from self" not in query.lower():
         query = f"FROM self {query}"
-    con = duckdb.connect(config={"enable_external_access": "false"})
     try:
-        con.register("self", frame)
-        result = con.sql(query).pl()
+        # One SELECT on this table only, with the statistics apps' limits on time, memory and rows.
+        result = run_duckdb_sql(query, lambda con: con.register("self", frame), limit=clamp_limit(limit))
     except Exception as exc:
         raise ClubApiError(
             f"Postmortem SQL failed: {exc}", status_code=400) from exc
-    finally:
-        con.close()
     result = _scale_percentage_columns(result)
     table = dataframe_to_table(result, limit=limit, meta=meta)
     table["meta"]["percentage_scale"] = "0-100"
@@ -3684,20 +3681,20 @@ def session_sql(
         session_id, refresh=refresh, allow_live=allow_live)
     cap = clamp_limit(limit)
     query = sql.strip().rstrip(";")
-    con = duckdb.connect(config={"enable_external_access": "false"})
-    try:
+
+    def tables(con: Any) -> None:
         for name, frame in dfs.items():
             if frame.width:  # DuckDB refuses a table without columns (an empty strat_place)
                 con.register(name, frame)
-        result = con.sql(query).pl()
+
+    try:
+        result = run_duckdb_sql(query, tables, limit=cap)
     except Exception as exc:
         raise ClubApiError(
             f"SQL failed: {exc}",
             status_code=400,
             hint=f"Registered tables: {', '.join(sorted(dfs))}",
         ) from exc
-    finally:
-        con.close()
     meta = dict(meta)
     meta["sql"] = query
     table = dataframe_to_table(result, limit=cap, meta=meta)

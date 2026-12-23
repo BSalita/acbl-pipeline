@@ -610,7 +610,7 @@ def create_model_data(
         'EV_(NS|EW)_[NESW]_[CDHSN]_Max':pl.Float32,
         'EV_(NS|EW)_[NESW]_[CDHSN]_Max_Col':pl.String,
         'EV_(NS|EW)_[NESW]_[CDHSN]_[1-7]_(NV|V)':pl.Float32,
-        r'EV_(NS|EW)_[NESW]_[CDHSN]_[1-7]_(NV|V)_\d+_-?\d+':pl.Float32,
+        r'EV_(NS|EW)_[NESW]_[CDHSN]_[1-7]_(NV|V)_\d+_-?\d+':pl.Float32, # no longer stored; keep for older files: a column without a pattern stops this step.
         'EV_(NS|EW)_[NESW]_[CDHSN]_(NV|V)_Max':pl.Float32,
         'EV_(NS|EW)_[NESW]_[CDHSN]_(NV|V)_Max_Col':pl.String,
         'EV_(NV|V)_Max':pl.Float32,

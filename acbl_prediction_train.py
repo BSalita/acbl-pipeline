@@ -84,6 +84,7 @@ outputPath = acblPath
 # (max relative gap 4e-8). Not read at all, which also keeps the club train
 # frame from paging (~1.4 TB decoded with them, ~0.35 TB without). Pct_NS
 # already pruned these. The per-contract EV sums and *_Max columns stay.
+# mlBridge no longer stores these columns; the pattern is for files made before that.
 DUPLICATE_INPUT_PATTERNS = [
     r'^EV_(NS|EW)_[NESW]_[CDHSN]_[1-7]_(V|NV)_\d+_-?\d+$',
 ]
@@ -98,6 +99,11 @@ def _input_columns(parquet_file: pathlib.Path, y_name: str, *, keep_ev_duplicate
         patterns += PCT_NS_DROP_PATTERNS
     regexes = [re.compile(p) for p in patterns]
     names = list(pl.read_parquet_schema(parquet_file))
+    if keep_ev_duplicates and not any(re.match(p, c) for p in DUPLICATE_INPUT_PATTERNS for c in names):
+        raise ValueError(
+            f"--keep-ev-duplicates: {parquet_file.name} does not hold the EV_..._<tricks>_<score> columns. "
+            "mlBridge no longer stores them; they are scaled copies of the Probs_* columns. "
+            "Train without this option.")
     keep = [c for c in names if not any(rx.match(c) for rx in regexes)]
     print(f"   Reading {len(keep):,} of {len(names):,} columns from {parquet_file.name} "
           f"({len(names) - len(keep):,} skipped: duplicate EV inputs"
@@ -368,7 +374,9 @@ def _parse_cli_args():
     parser.add_argument(
         "--keep-ev-duplicates", action="store_true",
         help=("Also train on the 3,920 EV_..._<tricks>_<score> columns, which are "
-              "scaled copies of Probs_* columns (the behavior before 2026-10-24)."),
+              "scaled copies of Probs_* columns (the behavior before 2026-10-24). "
+              "mlBridge no longer stores them: with a file that does not hold them "
+              "the run stops."),
     )
     parser.add_argument(
         "--out-dir", type=pathlib.Path, default=None,

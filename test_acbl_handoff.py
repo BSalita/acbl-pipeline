@@ -383,3 +383,84 @@ class HistoricalSessionMissTests(unittest.TestCase):
                 self.assertIsNone(svc._historical_augmented_parquet("777"))
                 self.assertIsNone(svc._historical_postmortem_lazy("777"))
         self.assertEqual(scan.call_count, 1)
+
+
+class HandedPagesAndOurTablesTests(_HandoffCase):
+    """A game that only our tables hold (no boards here), written as small parquet files."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        folder = Path(self._tmp.name) / "tables"
+        folder.mkdir()
+        for name, row in (
+            ("events", {"id": "993420", "club_id_number": "267096", "name": "Friday", "start_date": "09/26/2024",
+                        "club_name": "Test Club", "type": "PAIRS", "board_scoring_method": "MATCH_POINTS"}),
+            ("sessions", {"id": "1", "event_id": "993420"}),
+            ("sections", {"id": "2", "session_id": "1"}),
+            ("pair_summaries", {"id": "3", "section_id": "2", "percentage": "58.18"}),
+        ):
+            pl.DataFrame([row]).write_parquet(folder / f"{name}.parquet")
+
+        def scan(name: str):
+            path = folder / f"{name}.parquet"
+            return pl.scan_parquet(path) if path.is_file() else None
+
+        tables = patch.object(svc, "_parquet_scan", scan)
+        tables.start()
+        self.addCleanup(tables.stop)
+
+    @staticmethod
+    def _page(percentage: str, club: str = "267096") -> str:
+        pair = {"id": 3, "percentage": percentage}
+        data = {"id": 993420, "club_id_number": club, "sessions": [{"sections": [{"pair_summaries": [pair]}]}]}
+        return _pad(f"<script>var data = {json.dumps(data)};</script>")
+
+    def test_a_page_must_agree_with_the_saved_scores(self) -> None:
+        url = "https://my.acbl.org/club-results/details/993420"
+        for html in (self._page("11.11"), self._page("58.18", club="5")):
+            with self.assertRaises(svc.ClubApiError) as caught:
+                svc.ingest_browser_handoff(url, html)
+            self.assertEqual(caught.exception.status_code, 422)
+        self.assertIsNone(svc._fresh_session_handoff_path("993420"))
+        self.assertTrue(svc.ingest_browser_handoff(url, self._page("58.18"))["ok"])
+        self.assertIsNotNone(svc._fresh_session_handoff_path("993420"))
+
+    def test_a_list_page_adds_no_saved_game_of_others_and_no_foreign_address(self) -> None:
+        link = '<tr><td>12/31/2026</td><td>C</td><td><a href="{}/club-results/details/{}">E</a></td></tr>'
+        html = _pad("<table>" + link.format("", 993420) + link.format("@x.example", 7) + "</table>")
+        for url, read in (
+            ("https://my.acbl.org/club-results/108571", lambda: svc.club_games("108571")),
+            ("https://my.acbl.org/club-results/my-results/2663279", lambda: svc.player_games("2663279")),
+        ):
+            svc.ingest_browser_handoff(url, html)
+            (row,) = read()["rows"]
+            self.assertEqual(row["session_id"], "7")
+            self.assertEqual(row["details_url"], "https://my.acbl.org/club-results/details/7")
+            self.assertEqual(row["listing_source"], "browser handoff")
+
+
+class HandedPageFilesTests(_HandoffCase):
+    def test_only_plain_numbers_are_ids(self) -> None:
+        for ident in ("0993420", "9" * 13, "\u0661\u0662"):
+            with self.assertRaises(svc.ClubApiError) as caught:
+                svc.ingest_browser_handoff(f"https://my.acbl.org/club-results/details/{ident}", SESSION_HTML)
+            self.assertEqual(caught.exception.status_code, 400)
+
+    def test_a_long_page_without_results_is_read_at_once(self) -> None:
+        began = time.monotonic()
+        self.assertIsNone(svc.session_details_from_html("var data={" * 100_000))
+        self.assertLess(time.monotonic() - began, 10)
+
+    def test_files_are_compact_limited_in_total_and_removed(self) -> None:
+        url = "https://my.acbl.org/club-results/details/993420"
+        svc.ingest_browser_handoff(url, SESSION_HTML)
+        svc.ingest_browser_handoff("https://my.acbl.org/club-results/108571", CLUB_HTML)
+        self.assertNotIn("\n", svc._session_handoff_copy("993420").read_text(encoding="utf-8"))
+        with patch.object(svc, "HANDOFF_MAX_TOTAL_BYTES", 10), self.assertRaises(svc.ClubApiError) as caught:
+            svc.ingest_browser_handoff(url, SESSION_HTML)
+        self.assertEqual(caught.exception.status_code, 503)
+        old = time.time() - svc.HANDOFF_TTL_S - 60
+        for path in [p for p in self.cache.rglob("*") if p.is_file()]:
+            os.utime(path, (old, old))
+        self.assertEqual(svc._drop_old_handoffs(), 0)
+        self.assertEqual([p for p in self.cache.rglob("*") if p.is_file()], [])

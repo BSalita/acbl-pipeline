@@ -15,6 +15,9 @@ import io
 import contextlib
 import contextvars
 import json
+import uuid
+import itertools
+import functools
 import math
 import os
 import pathlib
@@ -48,7 +51,6 @@ from mlBridge.mlBridgeAcblLib import (  # noqa: E402
     create_acbl_browser_context,
     wait_through_acbl_challenge,
     create_club_dfs,
-    extract_json_from_var_data,
     get_club_results_details_data_playwright,
     parse_acbl_events_from_html,
     resolve_acbl_browser_profile_dir,
@@ -77,9 +79,10 @@ CLOUDFLARE_HINT = (
 # Cloudflare block does not throw away the listing they just retrieved.
 HANDOFF_TTL_S = 6 * 60 * 60
 HANDOFF_MAX_CHARS = 12_000_000
+HANDOFF_MAX_TOTAL_BYTES = 500_000_000  # all handed-over pages together
 HANDOFF_SOURCE = "browser handoff"
 _HANDOFF_URL_RE = re.compile(
-    r"^https://my\.acbl\.org/club-results/(?:(?P<kind>my-results|details)/)?(?P<id>\d+)/?$",
+    r"^https://my\.acbl\.org/club-results/(?:(?P<kind>my-results|details)/)?(?P<id>[1-9][0-9]{0,11})/?$",
     re.IGNORECASE,
 )
 
@@ -902,12 +905,40 @@ def _usable_handoff_postmortem(session_id: str, player_id: str) -> Optional[path
     return built if built.is_file() and built.stat().st_mtime >= copy.stat().st_mtime else None
 
 
-def _drop_old_handoffs() -> None:
-    """Handed-over sessions and what was built from them, once their time is over."""
-    for pattern in ("*.data.json", "*.parquet"):
-        for path in (CACHE_DIR / "_handoff").glob(pattern):
-            if not _handoff_is_fresh(path):
+def _drop_old_handoffs() -> int:
+    """Remove handed-over pages and what was built from them, once their time is over; bytes left."""
+    left = 0
+    for pattern in ("_handoff/*", "*/*.handoff.html"):
+        for path in CACHE_DIR.glob(pattern):
+            try:
+                stat = path.stat()
+            except FileNotFoundError:  # another request has just renamed or removed it
+                continue
+            if time.time() - stat.st_mtime <= HANDOFF_TTL_S:
+                left += stat.st_size
+            else:
                 path.unlink(missing_ok=True)
+    return left
+
+
+def _write_handoff(path: pathlib.Path, text: str) -> None:
+    """Keep a handed-over page: a reader sees the old file or the new one, never a part of it."""
+    if _drop_old_handoffs() + len(text) > HANDOFF_MAX_TOTAL_BYTES:
+        raise ClubApiError("Too many pages were sent lately. Try again in a few hours.", status_code=503)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
+    try:
+        part.write_text(text, encoding="utf-8")
+        for attempt in range(20):
+            try:
+                part.replace(path)
+                return
+            except PermissionError:  # Windows: somebody is reading the old file
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def _own_listing(path: pathlib.Path) -> Any:
@@ -928,7 +959,11 @@ def _with_handed_rows(
         row["listing_source"] = "cached game-list JSON (originally web)"
     known = _merge_game_rows(history, saved)
     ids = {str(row.get("session_id")) for row in known}
-    return [row for row in handed if str(row.get("session_id")) not in ids] + known
+    added = [row for row in handed if str(row.get("session_id")) not in ids]
+    # A game that our tables hold, but not in this list, belongs to another club or to other players.
+    events = _collect_parquet_rows("events", "id", [row.get("session_id") for row in added])
+    elsewhere = set(events.get_column("id").cast(pl.Utf8).to_list()) if events is not None else set()
+    return [row for row in added if str(row.get("session_id")) not in elsewhere] + known
 
 
 def html_is_cloudflare_challenge(html: str) -> bool:
@@ -968,6 +1003,9 @@ def classify_handoff_url(url: str) -> Tuple[str, str, str]:
     return kind, ident, canonical
 
 
+_VAR_DATA_RE = re.compile(r"\bvar\s{1,20}data\s{0,20}=\s{0,20}(?=\{)")
+
+
 def session_details_from_html(html: str) -> Optional[Dict[str, Any]]:
     """Session JSON embedded in a details page, without launching a browser."""
     soup = BeautifulSoup(html, "html.parser")
@@ -983,12 +1021,28 @@ def session_details_from_html(html: str) -> Optional[Dict[str, Any]]:
         if isinstance(raw, str) and raw:
             try:
                 parsed = json.loads(raw)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 continue
             if isinstance(parsed, dict):
                 return parsed
-    parsed = extract_json_from_var_data(html)
-    return parsed if isinstance(parsed, dict) else None
+    # JSON is read where it starts; no pattern has to find its end.
+    for match in itertools.islice(_VAR_DATA_RE.finditer(html), 5):
+        try:
+            parsed, _end = json.JSONDecoder().raw_decode(html, match.end())
+        except (json.JSONDecodeError, RecursionError):
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+@functools.lru_cache(maxsize=16)
+def _read_handed_list(kind: str, ident: str, path: pathlib.Path, _mtime_ns: int) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """The games of a handed-over list, parsed once for each page (a long one takes seconds)."""
+    html = _fresh_handoff_html(path)
+    if html is None:
+        return {}, []
+    return parse_club_page(html, ident) if kind == "club" else ({}, parse_player_games_html(html, ident))
 
 
 def _club_games_from_handoff(
@@ -999,14 +1053,13 @@ def _club_games_from_handoff(
     end_date: Optional[str],
     cap: int,
 ) -> Optional[Dict[str, Any]]:
-    html = _fresh_handoff_html(_club_handoff_path(club_id))
-    if html is None:
+    path = _club_handoff_path(club_id)
+    if not _handoff_is_fresh(path):
         return None
-    info, live_rows = parse_club_page(html, club_id)
+    info, live_rows = _read_handed_list("club", club_id, path, path.stat().st_mtime_ns)
     if not live_rows:
         return None
-    for row in live_rows:
-        row["listing_source"] = "browser handoff"
+    info, live_rows = dict(info), [{**row, "listing_source": "browser handoff"} for row in live_rows]
     listing = CACHE_DIR / str(club_id) / f"{club_id}.games.json"
     own = _own_listing(listing) or {}
     if own.get("info"):
@@ -1035,12 +1088,13 @@ def _player_games_from_handoff(
     parquet_rows: List[Dict[str, Any]],
     cap: int,
 ) -> Optional[Dict[str, Any]]:
-    html = _fresh_handoff_html(_player_handoff_path(player_id))
-    if html is None:
+    path = _player_handoff_path(player_id)
+    if not _handoff_is_fresh(path):
         return None
-    live_rows = parse_player_games_html(html, player_id)
+    _info, live_rows = _read_handed_list("player", player_id, path, path.stat().st_mtime_ns)
     if not live_rows:
         return None
+    live_rows = [{**row, "listing_source": "browser handoff"} for row in live_rows]
     rows = _with_handed_rows(live_rows, parquet_rows, CACHE_DIR / "_players" / f"{player_id}.games.json")
     return rows_to_table(
         rows,
@@ -1088,9 +1142,7 @@ def _ingest_club_handoff(club_id: str, url: str, html: str) -> Dict[str, Any]:
         )
     for row in rows:
         row["listing_source"] = "browser handoff"
-    path = _club_handoff_path(club_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(html, encoding="utf-8")
+    _write_handoff(_club_handoff_path(club_id), html)
     name = info.get("club_name") or club_id
     return {
         "ok": True,
@@ -1111,9 +1163,7 @@ def _ingest_player_handoff(player_id: str, url: str, html: str) -> Dict[str, Any
             status_code=422,
             hint="Send the page after the game table is visible.",
         )
-    path = _player_handoff_path(player_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(html, encoding="utf-8")
+    _write_handoff(_player_handoff_path(player_id), html)
     return {
         "ok": True,
         "kind": "player",
@@ -1124,6 +1174,41 @@ def _ingest_player_handoff(player_id: str, url: str, html: str) -> Dict[str, Any
             f"Saved {len(rows)} games for player {player_id}. Ask again to use them."
         ),
     }
+
+
+def _agrees_with_saved_scores(session_id: str, club_id: str, data: Dict[str, Any]) -> bool:
+    """False when our tables list this game with another club or with other percentages of the pairs.
+
+    Most games of our lists have no boards here, so a page for them is welcome; but it must not
+    show scores that differ from the ones we have.
+    """
+    club = _club_of_session_from_parquet(session_id)
+    if club is None:
+        return True
+    if club != club_id:
+        return False
+    sessions = _collect_parquet_rows("sessions", "event_id", [session_id])
+    ids = sessions.get_column("id").to_list() if sessions is not None else []
+    sections = _collect_parquet_rows("sections", "session_id", ids)
+    ids = sections.get_column("id").to_list() if sections is not None else []
+    pairs = _collect_parquet_rows("pair_summaries", "section_id", ids)
+    if pairs is None or "percentage" not in pairs.columns:
+        return True
+    saved = {
+        str(pair): round(score, 2)
+        for pair, score in pairs.select("id", "percentage").iter_rows()
+        if score is not None
+    }
+    page: Dict[str, Any] = {}
+    try:
+        for session in data.get("sessions") or []:
+            for section in session.get("sections") or []:
+                for pair in section.get("pair_summaries") or []:
+                    if pair.get("percentage") not in (None, ""):
+                        page[str(pair.get("id"))] = round(float(pair["percentage"]), 2)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return not saved or page == saved
 
 
 def _ingest_session_handoff(session_id: str, url: str, html: str) -> Dict[str, Any]:
@@ -1143,12 +1228,16 @@ def _ingest_session_handoff(session_id: str, url: str, html: str) -> Dict[str, A
             hint="Send the page of that session, after the board results are visible.",
         )
     marker = _session_handoff_marker(session_id)
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    _drop_old_handoffs()
     known = find_session_cache(session_id) is not None or _historical_augmented_parquet(session_id) is not None
     if not known:
-        _save_json(_session_handoff_copy(session_id), data)
-    marker.write_text(club_id, encoding="utf-8")
+        if not _agrees_with_saved_scores(session_id, club_id, data):
+            raise ClubApiError(
+                f"The page does not agree with the saved scores of session {session_id}",
+                status_code=422,
+                hint="Send the page of that session as my.acbl.org shows it.",
+            )
+        _write_handoff(_session_handoff_copy(session_id), json.dumps(data, ensure_ascii=False))
+    _write_handoff(marker, club_id)
     if known:
         return {
             "ok": True,
@@ -1239,7 +1328,7 @@ def parse_player_games_html(html: str, player_id: str) -> List[Dict[str, Any]]:
             "score": texts[5] if len(texts) > 5 else None,
             "club_id": club_id,
         }
-    for event_id, (_url, detail_url, msg, club_id) in parsed.items():
+    for event_id, (_url, _detail_url, msg, club_id) in parsed.items():
         extra = by_id.get(str(event_id), {})
         rows.append(
             {
@@ -1250,7 +1339,7 @@ def parse_player_games_html(html: str, player_id: str) -> List[Dict[str, Any]]:
                 "event": extra.get("event") or msg,
                 "session": extra.get("session"),
                 "score": extra.get("score"),
-                "details_url": detail_url,
+                "details_url": f"{ACBL_ORIGIN}/club-results/details/{event_id}",
                 "player_id": str(player_id),
                 "listing_source": "downloaded from ACBL web",
             }

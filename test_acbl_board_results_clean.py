@@ -72,9 +72,14 @@ class OneWinnerSectionTests(unittest.TestCase):
     })
     PLAYERS = pl.DataFrame({"pair_summary_id": [11, 12, 21, 22, 23, 31, 32, 33] * 2 + [41, 42]})
 
-    def attach(self, rows):
+    def attach(self, rows, one_winner=True):
         brs = pl.DataFrame(rows, schema=["section_id", "ns_pair", "ew_pair"], orient="row").with_row_index("row")
-        return attach_pair_summary_ids(brs, *pair_summary_seats(self.PAIRS, self.PLAYERS))
+        return attach_pair_summary_ids(brs, *pair_summary_seats(self.PAIRS, self.PLAYERS, one_winner))
+
+    def test_off_by_default(self):
+        ns, ew = pair_summary_seats(self.PAIRS, self.PLAYERS)
+        self.assertEqual((ns["pair_summary_id"].to_list(), ew["pair_summary_id"].to_list()), ([11], [12]))
+        self.assertEqual(self.attach([(2, 1, 2), (1, 1, 1)], one_winner=False)["row"].to_list(), [1])
 
     def test_a_pair_without_direction_sits_either_way(self):
         out = self.attach([(2, 1, 2), (1, 1, 1), (2, 3, 1), (2, 2, 3)])
@@ -89,7 +94,7 @@ class OneWinnerSectionTests(unittest.TestCase):
         self.assertEqual(out.row(0, named=True)["ns_pair_summary_id"], 23)
 
     def test_a_repeated_key_stops_the_run(self):
-        ns, ew = pair_summary_seats(self.PAIRS, self.PLAYERS)
+        ns, ew = pair_summary_seats(self.PAIRS, self.PLAYERS, one_winner=True)
         brs = pl.DataFrame({"section_id": [2], "ns_pair": [1], "ew_pair": [2]})
         with self.assertRaises(pl.exceptions.ComputeError):
             attach_pair_summary_ids(brs, pl.concat([ns, ns]), ew)

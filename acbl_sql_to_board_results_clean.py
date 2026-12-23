@@ -90,27 +90,30 @@ def drop_out_of_range_pct(df: pl.DataFrame, label: str) -> pl.DataFrame:
     return kept
 
 
-def pair_summary_seats(pair_summaries: pl.DataFrame, players: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
+def pair_summary_seats(pair_summaries: pl.DataFrame, players: pl.DataFrame, one_winner: bool = False) -> tuple[pl.DataFrame, pl.DataFrame]:
     """(N-S lookup, E-W lookup): section_id, pair_number -> pair_summary_id.
 
     ACBL gives the pairs of a one-winner (Howell) game no direction: a pair sits N-S on some
-    boards and E-W on others, and its number alone identifies it. Such a pair is in both lookups.
-    Until 2026-12 these games were dropped here: 33.4 million results with clean deals.
+    boards and E-W on others, and its number alone identifies it. By default these pairs are in
+    neither lookup, so their games are left out: the postmortem reports, pair Elo and the rankings
+    per direction are written for two-winner games (user's decision, 2026-12-23).
 
-    Left out are sections without directions that repeat a pair number (397 of 457,759 on
-    2026-12-23: the number does not say which pair sat there) and entries without a direction that
-    are not two players (individual games have one player per entry). Each key is unique in each
-    lookup, as attach_pair_summary_ids requires.
+    With one_winner such a pair is in both lookups. Still left out are sections that repeat a pair
+    number (397 of 457,759 on 2026-12-23: the number does not say which pair sat there) and
+    entries that are not two players (individual games have one player per entry). Each key is
+    unique in each lookup, as attach_pair_summary_ids requires.
     """
     key = ['section_id', 'pair_number']
-    two_players = players.group_by('pair_summary_id').len().filter(pl.col('len') == 2)
-    either = (
-        pair_summaries.filter(pl.col('direction').is_null())
-        .filter(pl.struct(key).is_unique().all().over('section_id'))
-        .join(two_players, on='pair_summary_id', how='semi')
-    )
-    print(f"One-winner sections: {either['section_id'].n_unique():,} kept, "
-          f"{pair_summaries.filter(pl.col('direction').is_null())['section_id'].n_unique() - either['section_id'].n_unique():,} left out")
+    undirected = pair_summaries.filter(pl.col('direction').is_null())
+    either = undirected.clear()
+    if one_winner:
+        two_players = players.group_by('pair_summary_id').len().filter(pl.col('len') == 2)
+        either = (
+            undirected.filter(pl.struct(key).is_unique().all().over('section_id'))
+            .join(two_players, on='pair_summary_id', how='semi')
+        )
+    kept = either['section_id'].n_unique()
+    print(f"One-winner sections: {kept:,} kept, {undirected['section_id'].n_unique() - kept:,} left out")
     ns, ew = (
         pl.concat([pair_summaries.filter(pl.col('direction') == direction), either]).select(*key, 'pair_summary_id')
         for direction in ('NS', 'EW')
@@ -290,8 +293,12 @@ def get_tournament_schemas():
     return sql_selects_d, schema_d
 
 
-def club_board_results_clean():
-    """Process club board results."""
+def club_board_results_clean(one_winner: bool = False):
+    """Process club board results.
+
+    one_winner=True also keeps one-winner (Howell) games, and adds a one_winner column that marks
+    them so later steps can leave them out. Off, the output is what it was before the option.
+    """
     print("Processing club board results...")
     
     sql_selects_d, schema_d = get_club_schemas()
@@ -381,8 +388,13 @@ def club_board_results_clean():
     pair_summaries = dfs_adbc['pair_summaries']
     
     br_b_sections_sessions_events_df = attach_pair_summary_ids(
-        br_b_sections_sessions_events_df, *pair_summary_seats(pair_summaries, dfs_adbc['players'])
+        br_b_sections_sessions_events_df, *pair_summary_seats(pair_summaries, dfs_adbc['players'], one_winner)
     )
+    if one_winner:
+        undirected = pair_summaries.filter(pl.col('direction').is_null())['section_id'].unique()
+        br_b_sections_sessions_events_df = br_b_sections_sessions_events_df.with_columns(
+            pl.col('section_id').is_in(undirected.implode()).alias('one_winner')
+        )
     print(f"After dropping results without two known pairs: {br_b_sections_sessions_events_df.shape}")
 
     del pair_summaries
@@ -696,15 +708,18 @@ def _parse_club_tournament_args():
     parser = argparse.ArgumentParser(description="Clean ACBL board results from SQLite.")
     parser.add_argument("--club", action="store_true", help="Process club data only")
     parser.add_argument("--tournament", action="store_true", help="Process tournament data only")
+    parser.add_argument("--one-winner", action="store_true",
+                        help="Club: also keep one-winner (Howell) games, marked in a one_winner column. Off by "
+                             "default: reports, pair Elo and rankings per direction do not handle them yet")
     args = parser.parse_args()
     if not args.club and not args.tournament:
-        return ["club", "tournament"]
+        return ["club", "tournament"], args.one_winner
     modes = []
     if args.club:
         modes.append("club")
     if args.tournament:
         modes.append("tournament")
-    return modes
+    return modes, args.one_winner
 
 
 if __name__ == "__main__":
@@ -712,10 +727,11 @@ if __name__ == "__main__":
     from mlBridge import print_started, print_ended
     program_start_time = print_started()
 
-    for club_or_tournament in _parse_club_tournament_args():
+    modes, one_winner = _parse_club_tournament_args()
+    for club_or_tournament in modes:
         t = time.time()
         if club_or_tournament == "club":
-            club_board_results_clean()
+            club_board_results_clean(one_winner)
         elif club_or_tournament == "tournament":
             # Uses existing acbl_club_board_results_cleaned.parquet for MasterPoints enrichment.
             tournament_board_results_clean()

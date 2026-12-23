@@ -20,25 +20,31 @@ from fastapi.responses import JSONResponse
 import acbl_club_api_service as svc
 
 
-class HistoryOnlyMiddleware:
-    """X-ACBL-History-Only: 1 -> the request is answered from saved history only."""
+class CallerFlagsMiddleware:
+    """A header with the value 1 sets the matching flag of the service for that request.
 
-    _HEADER = svc.HISTORY_ONLY_HEADER.lower().encode("latin-1")
+    X-ACBL-History-Only: answer from saved history only.
+    X-ACBL-Full-Tables: every field of the ACBL files, not only the listed columns.
+    """
+
+    _FLAGS = {
+        svc.HISTORY_ONLY_HEADER.lower().encode("latin-1"): svc.HISTORY_ONLY,
+        svc.FULL_TABLES_HEADER.lower().encode("latin-1"): svc.FULL_TABLES,
+    }
 
     def __init__(self, app) -> None:
         self.app = app
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope.get("type") == "http" and any(
-            name == self._HEADER and value.strip() == b"1" for name, value in scope.get("headers") or []
-        ):
-            token = svc.HISTORY_ONLY.set(True)
-            try:
-                await self.app(scope, receive, send)
-            finally:
-                svc.HISTORY_ONLY.reset(token)
-            return
-        await self.app(scope, receive, send)
+        headers = (scope.get("headers") or []) if scope.get("type") == "http" else []
+        flags = {self._FLAGS[name] for name, value in headers if name in self._FLAGS and value.strip() == b"1"}
+        tokens = [(flag, flag.set(True)) for flag in flags]
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            for flag, token in tokens:
+                flag.reset(token)
+
 
 ACBL_CLUB_API_PORT = int(os.environ.get("ACBL_CLUB_API_PORT", "8508"))
 
@@ -58,7 +64,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(HistoryOnlyMiddleware)
+app.add_middleware(CallerFlagsMiddleware)
 
 
 @app.exception_handler(svc.ClubApiError)
@@ -204,7 +210,13 @@ def get_session_table(
 def get_session_raw(
     session_id: str, response: Response, refresh: bool = Query(False)
 ) -> dict:
-    """Verbatim details JSON (nested), for the postmortem augmentation pipeline."""
+    """Verbatim details JSON (nested), for callers that ask for full tables."""
+    if not svc.FULL_TABLES.get():
+        raise svc.ClubApiError(
+            f"The raw file needs the header {svc.FULL_TABLES_HEADER}: 1",
+            status_code=403,
+            hint=f"GET /sessions/{session_id}/frames has the session's tables.",
+        )
     data, source = svc.session_raw_with_source(session_id, refresh=refresh)
     response.headers["X-ACBL-Data-Source"] = source
     return data
@@ -212,7 +224,7 @@ def get_session_raw(
 
 @app.get("/sessions/{session_id}/frames")
 def get_session_frames(session_id: str, refresh: bool = Query(False)) -> dict:
-    """Flat session tables for postmortem processing, including parquet fallback."""
+    """Flat session tables, including parquet fallback."""
     return svc.session_frames_payload(session_id, refresh=refresh)
 
 

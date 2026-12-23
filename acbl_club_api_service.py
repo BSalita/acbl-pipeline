@@ -58,6 +58,8 @@ from mlBridge.mlBridgeAcblPostmortemLib import (  # noqa: E402
     build_tournament_postmortem,
 )
 
+from acbl_results_columns import postmortem_view, session_view  # noqa: E402
+
 ACBL_ORIGIN = "https://my.acbl.org"
 DEFAULT_ROW_LIMIT = 200
 MAX_ROW_LIMIT = 2000
@@ -194,6 +196,10 @@ SCRAPE_LOCK_WAIT_S = float(os.environ.get("ACBL_SCRAPE_LOCK_WAIT_S", "10"))
 # The server's middleware sets this for the request.
 HISTORY_ONLY_HEADER = "X-ACBL-History-Only"
 HISTORY_ONLY: "contextvars.ContextVar[bool]" = contextvars.ContextVar("acbl_history_only", default=False)
+# The session tables, results and SQL answer with the columns listed in acbl_results_columns.
+# A request with the header X-ACBL-Full-Tables: 1 gets every field of the ACBL files.
+FULL_TABLES_HEADER = "X-ACBL-Full-Tables"
+FULL_TABLES: "contextvars.ContextVar[bool]" = contextvars.ContextVar("acbl_full_tables", default=False)
 # A listing fetch that has the browser but is held by the Cloudflare check: the
 # request stops waiting after this long and answers from the caches; the fetch
 # keeps the browser (so a human can still clear the check) and ends on its own.
@@ -1918,6 +1924,9 @@ def _validated_postmortem_cache(
     if not player_columns:
         cache_file.unlink(missing_ok=True)
         return None
+    kept = postmortem_view(frame)
+    extra_columns = kept.width < frame.width  # a file from before the column list
+    frame = kept
     has_legacy_float_ids = any(
         frame.filter(
             pl.col(name).cast(pl.String).str.ends_with(".0")
@@ -1939,10 +1948,12 @@ def _validated_postmortem_cache(
     ):
         cache_file.unlink(missing_ok=True)
         return None
-    if has_legacy_float_ids:
+    if has_legacy_float_ids or extra_columns:
+        built_at = cache_file.stat().st_mtime
         temp_file = cache_file.with_suffix(
             f".{threading.get_ident()}.validated.tmp.parquet")
         frame.write_parquet(temp_file, compression="zstd")
+        os.utime(temp_file, (built_at, built_at))  # the answers report this as fetched_at
         os.replace(temp_file, cache_file)
     return cache_file.read_bytes()
 
@@ -2523,7 +2534,7 @@ def session_augmented_parquet(
                 f"Could not build postmortem for session {sid}: {exc}",
                 status_code=422,
             ) from exc
-        frame = frame.with_columns(
+        frame = postmortem_view(frame).with_columns(
             pl.lit(_POSTMORTEM_CACHE_VERSION).alias("_api_cache_version"))
         temp_file = cache_file.with_suffix(".tmp.parquet")
         frame.write_parquet(temp_file, compression="zstd")
@@ -3240,6 +3251,9 @@ def _historical_pair_summaries(frame: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+_PROJECTION_SOURCE = "historical augmented parquet projection"
+
+
 def session_frames_from_augmented_parquet(
     session_id: str,
 ) -> Optional[Tuple[Dict[str, pl.DataFrame], Dict[str, Any]]]:
@@ -3312,7 +3326,7 @@ def session_frames_from_augmented_parquet(
     }
     return dfs, {
         **source_meta,
-        "source": "historical augmented parquet projection",
+        "source": _PROJECTION_SOURCE,
         "cached": True,
         "table_semantics": (
             "Projected analytical tables; not the original raw JSON schema."
@@ -3410,9 +3424,25 @@ def session_dataframes(
     return dfs, meta
 
 
+def _answer_tables(
+    session_id: str, refresh: bool = False, allow_live: bool = True
+) -> Tuple[Dict[str, pl.DataFrame], Dict[str, Any]]:
+    """session_dataframes() with the listed columns only, unless the request asks for full tables.
+
+    The projection of the historical file is made from a fixed list already.
+    """
+    dfs, meta = session_dataframes(session_id, refresh=refresh, allow_live=allow_live)
+    if FULL_TABLES.get():
+        return dfs, meta
+    meta = {key: value for key, value in meta.items() if key != "cache_file"}
+    if meta.get("source") != _PROJECTION_SOURCE:
+        dfs = session_view(dfs)
+    return dfs, meta
+
+
 def session_frames_payload(session_id: str, refresh: bool = False) -> Dict[str, Any]:
     """JSON transport for create_club_dfs-compatible session frames."""
-    dfs, meta = session_dataframes(session_id, refresh=refresh)
+    dfs, meta = _answer_tables(session_id, refresh=refresh)
     return {
         "tables": {
             name: [
@@ -3430,7 +3460,7 @@ def session_tables(
     refresh: bool = False,
     allow_live: bool = True,
 ) -> Dict[str, Any]:
-    dfs, meta = session_dataframes(
+    dfs, meta = _answer_tables(
         session_id, refresh=refresh, allow_live=allow_live)
     rows = [
         {
@@ -3452,7 +3482,7 @@ def session_results(
     refresh: bool = False,
     allow_live: bool = True,
 ) -> Dict[str, Any]:
-    dfs, meta = session_dataframes(
+    dfs, meta = _answer_tables(
         session_id, refresh=refresh, allow_live=allow_live)
     name = (table or "board_results").strip()
     if name not in dfs:
@@ -3486,14 +3516,15 @@ def session_sql(
 ) -> Dict[str, Any]:
     if not sql or not sql.strip():
         raise ClubApiError("sql is required", status_code=400)
-    dfs, meta = session_dataframes(
+    dfs, meta = _answer_tables(
         session_id, refresh=refresh, allow_live=allow_live)
     cap = clamp_limit(limit)
     query = sql.strip().rstrip(";")
     con = duckdb.connect(config={"enable_external_access": "false"})
     try:
         for name, frame in dfs.items():
-            con.register(name, frame)
+            if frame.width:  # DuckDB refuses a table without columns (an empty strat_place)
+                con.register(name, frame)
         result = con.sql(query).pl()
     except Exception as exc:
         raise ClubApiError(

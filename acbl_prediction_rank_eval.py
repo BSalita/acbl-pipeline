@@ -5,7 +5,8 @@ Section ranking (club and tournament): each pair's predicted session
 percentage is the mean of its board predictions (``Pct_NS_Pred`` for North-South, the complement for
 East-West). Pairs are ranked against the other pairs in the same section and
 direction, as Mitchell games are scored, and compared with the actual ranks
-by Spearman correlation. Variants:
+by Spearman correlation. A one-winner (Howell) section is one field: a pair's
+boards in both directions count together. Variants:
 
 - ``model_raw``: the model output
 - ``model_section_centered``: shifted so each section averages 50%, as the
@@ -92,25 +93,60 @@ def center(column: str, over: list[str]) -> pl.Expr:
     return (pl.col(column) - pl.col(column).mean().over(over) + 0.5).clip(0.0, 1.0)
 
 
+def one_winner_sections(side: str) -> pl.DataFrame:
+    """session_id and section_id of the club sections where a pair sat in both directions.
+
+    ACBL gives the pairs of a one-winner game no direction, so step 2b puts the same
+    pair_summary_id in both columns there and nowhere else (0 of 756,110 two-winner sections on
+    2026-12-23). Tournament files have no such ids; their sections stay split by direction.
+    """
+    if side != "club":
+        return pl.DataFrame(schema={name: pl.Int64 for name in SECTION})
+    rows = pl.scan_parquet(ACBL_DIR / "acbl_club_board_results_augmented_step1.parquet")
+    ns, ew = (
+        rows.select(*SECTION, pl.col(f"{direction}_pair_summary_id").alias("id")).unique() for direction in ("ns", "ew")
+    )
+    return ns.join(ew, on=[*SECTION, "id"], how="semi").select(SECTION).unique().collect()
+
+
+def mark_one_winner(frame: pl.DataFrame, sections: pl.DataFrame) -> pl.DataFrame:
+    """Add one_winner: whether the row's section is in sections."""
+    if sections.is_empty():
+        return frame.with_columns(pl.lit(False).alias("one_winner"))
+    keys = sections.select(pl.col(name).cast(frame.schema[name]) for name in SECTION)
+    return frame.join(
+        keys.with_columns(pl.lit(True).alias("one_winner")), on=SECTION, how="left", validate="m:1", maintain_order="left"
+    ).with_columns(pl.col("one_winner").fill_null(False))
+
+
 def pair_sessions(frame: pl.DataFrame, columns: list[str]) -> pl.DataFrame:
-    """One row per pair per section and direction with 8+ boards: actual and predicted mean."""
+    """One row per pair and field with 8+ boards: actual and predicted mean.
+
+    A field is a section and direction, or the whole section (direction "both") where the
+    optional one_winner column is true.
+    """
+    one_winner = pl.col("one_winner") if "one_winner" in frame.columns else pl.lit(False)
     pieces = []
     for direction, number, east_west in (("NS", "Pair_Number_NS", False), ("EW", "Pair_Number_EW", True)):
         def side(name: str) -> pl.Expr:
             return (1.0 - pl.col(name)) if east_west else pl.col(name)
 
         pieces.append(
-            frame.group_by([*SECTION, number])
-            .agg(
-                side("Pct_NS").mean().alias("actual"),
-                *[side(name).mean().alias(name) for name in columns],
-                pl.len().alias("boards"),
+            frame.select(
+                *SECTION,
+                pl.when(one_winner).then(pl.lit("both")).otherwise(pl.lit(direction)).alias("direction"),
+                pl.col(number).alias("number"),
+                side("Pct_NS").alias("actual"),
+                *[side(name).alias(name) for name in columns],
             )
-            .filter(pl.col("boards") >= MIN_PAIR_BOARDS)
-            .drop(number)
-            .with_columns(pl.lit(direction).alias("direction"))
         )
-    return pl.concat(pieces, how="vertical")
+    return (
+        pl.concat(pieces, how="vertical")
+        .group_by([*SECTION, "direction", "number"])
+        .agg(pl.col("actual", *columns).mean(), pl.len().alias("boards"))
+        .filter(pl.col("boards") >= MIN_PAIR_BOARDS)
+        .select(*SECTION, "actual", *columns, "boards", "direction")
+    )
 
 
 def interval_calibration(frame: pl.DataFrame, column: str) -> dict:
@@ -192,6 +228,7 @@ def evaluate_ranking(side: str, suffix: str, predictions_dir: Path | None = None
         raise RuntimeError(f"{predictions_path.name} is not row-aligned with {test_path.name}")
 
     intercept, slope = fit_elo_line(train_path)
+    meta = mark_one_winner(meta, one_winner_sections(side))
     frame = (
         meta.with_columns(predicted["Pct_NS_Pred"].cast(pl.Float64).alias("model_raw"))
         .filter(pl.col("Pct_NS").is_not_null() & pl.col("Pct_NS").is_finite())

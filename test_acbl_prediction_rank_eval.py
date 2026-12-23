@@ -49,6 +49,21 @@ class SectionRankTests(unittest.TestCase):
         self.assertEqual(quality["section_directions"], 4)
         self.assertAlmostEqual(quality["pred"]["mean_spearman"], 0.0)
 
+    def test_a_one_winner_section_is_one_field(self):
+        # Pair n meets the others, N-S on half its boards; 4 boards in each direction, 8 in all.
+        rows = [
+            {"session_id": 1, "section_id": 10, "Board": b, "Pair_Number_NS": ns, "Pair_Number_EW": ew,
+             "Pct_NS": 0.5 + 0.05 * (ns - ew), "pred": 0.5 + 0.04 * (ns - ew)}
+            for b in range(4) for ns, ew in ((1, 2), (2, 1), (3, 4), (4, 3))
+        ]
+        frame = ev.mark_one_winner(pl.DataFrame(rows), pl.DataFrame({"session_id": [1], "section_id": [10]}))
+        pairs = ev.pair_sessions(frame, ["pred"])
+        self.assertEqual(pairs["direction"].to_list(), ["both"] * 4)
+        self.assertEqual(pairs["boards"].to_list(), [8] * 4)
+        self.assertEqual(ev.section_rank_quality(frame, ["pred"])["section_directions"], 1)
+        # Unmarked, each half is a field of its own with too few boards.
+        self.assertEqual(ev.pair_sessions(frame.drop("one_winner"), ["pred"]).height, 0)
+
     def test_pairs_with_too_few_boards_are_left_out(self):
         with self.assertRaises(ValueError):
             ev.section_rank_quality(_section(boards=ev.MIN_PAIR_BOARDS - 1), ["pred"])

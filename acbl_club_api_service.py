@@ -3198,6 +3198,48 @@ def session_frames_from_json(data: Dict[str, Any]) -> Dict[str, pl.DataFrame]:
     return dfs
 
 
+def _historical_pair_summaries(frame: pl.DataFrame) -> pl.DataFrame:
+    """One row per pair with its session percentage, from a session's board rows.
+
+    In a one-winner (Howell) section a pair sits in both directions, so its boards are taken
+    together and pair_direction is null, as in ACBL's own JSON. Such a section is one where a
+    pair_summary id appears in both directions.
+    """
+    ids = {"NS": "ns_pair_summary_id", "EW": "ew_pair_summary_id"}
+    one_winner: List[Any] = []
+    if {"section_name", *ids.values()}.issubset(frame.columns):
+        ns, ew = (frame.select("section_name", pl.col(name).alias("id")).drop_nulls() for name in ids.values())
+        one_winner = ns.join(ew, on=["section_name", "id"], how="semi")["section_name"].unique().to_list()
+    pieces: List[pl.DataFrame] = []
+    for direction in ("NS", "EW"):
+        required = [
+            "section_name", f"Pair_Number_{direction}",
+            *(f"Player_ID_{seat}" for seat in direction),
+            *(f"Player_Name_{seat}" for seat in direction),
+        ]
+        if not all(name in frame.columns for name in required):
+            continue
+        percentage = f"Pct_{direction}"
+        pieces.append(frame.select(
+            "section_name",
+            pl.col(f"Pair_Number_{direction}").alias("pair_number"),
+            *(pl.col(f"Player_ID_{seat}").alias(f"player_id_{n}") for n, seat in enumerate(direction, 1)),
+            *(pl.col(f"Player_Name_{seat}").alias(f"player_name_{n}") for n, seat in enumerate(direction, 1)),
+            pl.when(pl.col("section_name").is_in(one_winner)).then(None).otherwise(pl.lit(direction))
+            .alias("pair_direction"),
+            (pl.col(percentage) if percentage in frame.columns else pl.lit(None, dtype=pl.Float64)).alias("percentage"),
+        ))
+    if not pieces:
+        return pl.DataFrame()
+    keys = ["section_name", "pair_number", "player_id_1", "player_id_2", "player_name_1", "player_name_2", "pair_direction"]
+    return (
+        pl.concat(pieces, how="diagonal_relaxed")
+        .group_by(keys, maintain_order=True)
+        .agg(pl.col("percentage").mean() * 100)
+        .select(*keys[:-1], "percentage", "pair_direction")
+    )
+
+
 def session_frames_from_augmented_parquet(
     session_id: str,
 ) -> Optional[Tuple[Dict[str, pl.DataFrame], Dict[str, Any]]]:
@@ -3215,6 +3257,7 @@ def session_frames_from_augmented_parquet(
         "Tricks", "tricks_taken", "Declarer_Direction", "Declarer_ID",
         "Declarer_Name", "Score_NS", "Score_EW", "Pct_NS", "Pct_EW",
         "MP_NS", "MP_EW", "MP_Top", "Pair_Number_NS", "Pair_Number_EW",
+        "ns_pair_summary_id", "ew_pair_summary_id",
         "PBN", "Vul", "Vul_NS", "Vul_EW", "DD_Tricks",
         *(f"Player_ID_{seat}" for seat in "NESW"),
         *(f"Player_Name_{seat}" for seat in "NESW"),
@@ -3251,34 +3294,7 @@ def session_frames_from_augmented_parquet(
         [name for name in ("section_name", "Board") if name in frame.columns]
     )
 
-    pair_frames: List[pl.DataFrame] = []
-    for direction, seats in (("NS", "NS"), ("EW", "EW")):
-        required = [
-            "section_name", f"Pair_Number_{direction}",
-            *(f"Player_ID_{seat}" for seat in seats),
-            *(f"Player_Name_{seat}" for seat in seats),
-        ]
-        if all(name in frame.columns for name in required):
-            percentage = f"Pct_{direction}"
-            pair_frames.append(
-                frame.group_by(required, maintain_order=True).agg(
-                    (pl.col(percentage).mean() * 100).alias("percentage")
-                    if percentage in frame.columns
-                    else pl.lit(None).alias("percentage")
-                ).with_columns(
-                    pl.lit(direction).alias("pair_direction")
-                ).rename({
-                    f"Pair_Number_{direction}": "pair_number",
-                    f"Player_ID_{seats[0]}": "player_id_1",
-                    f"Player_ID_{seats[1]}": "player_id_2",
-                    f"Player_Name_{seats[0]}": "player_name_1",
-                    f"Player_Name_{seats[1]}": "player_name_2",
-                })
-            )
-    pair_summaries = (
-        pl.concat(pair_frames, how="diagonal_relaxed")
-        if pair_frames else pl.DataFrame()
-    )
+    pair_summaries = _historical_pair_summaries(frame)
     hand_records = (
         frame.select(["Board", "PBN"]).unique(maintain_order=True)
         if {"Board", "PBN"}.issubset(frame.columns)

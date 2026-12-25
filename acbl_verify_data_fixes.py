@@ -9,15 +9,19 @@ Checks:
     - Pair keys are null with an unknown member and ordered as strings.
     - A pair's session-start and session-end ratings are its own, and never missing
       (2026-11-15 fix in mlBridgeAugmentLib.compute_event_start_end_elo_columns).
+    - Club partners sit where ACBL puts them: the lower row number North or East, as ACBL's mark
+      '(swap names)' says too, and the same seats in every run (2026-12-25 fix in step 2b).
 
 Usage:
     python acbl_verify_data_fixes.py [--data-dir e:/bridge/data/acbl] [--since 2026-10-21]
 
-Exits 1 if any check fails. Reads only a few columns of each file (about a minute).
+Exits 1 if any check fails. Reads only a few columns of each file (about two minutes).
 """
 
 import argparse
+import contextlib
 import datetime
+import io
 import pathlib
 import sys
 import time
@@ -254,6 +258,82 @@ def check_contracts(path: pathlib.Path) -> list[Check]:
     )]
 
 
+def _who(number: pl.Expr, name: pl.Expr) -> pl.Expr:
+    """A player's ACBL number, or the name of a player without one."""
+    return pl.coalesce(number.cast(pl.String), name.cast(pl.String))
+
+
+def check_club_seats(path: pathlib.Path, players_table: pathlib.Path) -> list[Check]:
+    """Are the partners in the seats that ACBL gives them?
+
+    ACBL numbers the two players of a pair in seat order: the lower row number (players.id) sits
+    North or East. This reads the order from 1b's table on its own, not through 2b's function.
+    """
+    if not players_table.is_file():
+        return [Check(f"{path.name}: club seats", False, f"{players_table} missing")]
+    # The number as 2b reads it: leading digits, and 0 or no digits means that ACBL gives none.
+    number = pl.col("id_number").str.strip_chars().str.extract(r"^([-+]?[0-9]+)", 1).cast(pl.Int64, strict=False)
+    players = _scan(players_table).select(
+        pl.col("id").cast(pl.Int64).alias("player_id"),
+        pl.col("pair_summary_id").cast(pl.Int64),
+        pl.when(number != 0).then(number).cast(pl.String).alias("player_number"),
+        pl.col("name").alias("player_name"),
+        pl.col("mp_total").cast(pl.Float32, strict=False),
+    )
+    mark = r"\s*\(swap names\)\s*$"
+    who = _who(pl.col("player_number"), pl.col("player_name").str.replace(mark, "")).sort_by("player_id")
+    acbl = players.group_by("pair_summary_id").agg(
+        who.first().alias("lower"),
+        who.last().alias("higher"),
+        (pl.len() == 2).alias("two"),
+        pl.col("player_name").str.contains(mark).sort_by("player_id").last().alias("mark_on_higher"),
+        pl.col("player_name").str.contains(mark).sum().alias("marks"),
+    )
+    published = pl.concat([
+        _scan(path).select(
+            pl.col(f"{side}_pair_summary_id").alias("pair_summary_id"),
+            _who(pl.col(f"Player_ID_{first}"), pl.col(f"Player_Name_{first}")).alias("first"),
+            _who(pl.col(f"Player_ID_{second}"), pl.col(f"Player_Name_{second}")).alias("second"),
+        )
+        for side, first, second in (("ns", "N", "S"), ("ew", "E", "W"))
+    ]).unique("pair_summary_id")
+    exchanged = (pl.col("first") == pl.col("higher")) & (pl.col("second") == pl.col("lower")) & (pl.col("lower") != pl.col("higher"))
+    right = (pl.col("first") == pl.col("lower")) & (pl.col("second") == pl.col("higher"))
+    seats = _collect(
+        published.join(acbl, on="pair_summary_id").select(
+            pairs=pl.len(), exchanged=exchanged.sum(), other=(~right & ~exchanged).sum(),
+        )
+    ).row(0, named=True)
+    marks = _collect(acbl.filter("two").select(marks=pl.col("marks").sum(), wrong=pl.col("mark_on_higher").sum())).row(0, named=True)
+
+    # 2b's own function on every 50th pair, with the rows in three orders: a second run must agree.
+    from acbl_sql_to_board_results_clean import club_players_by_seat
+
+    some = _collect(players.filter(pl.col("pair_summary_id") % 50 == 0))
+    runs = []
+    for rows in (some, some.reverse(), some.sample(fraction=1.0, shuffle=True, seed=1)):
+        with contextlib.redirect_stdout(io.StringIO()):
+            runs.append([lookup.sort("pair_summary_id") for lookup in club_players_by_seat(rows)])
+    same = all(a.equals(b) for run in runs[1:] for a, b in zip(runs[0], run))
+    return [
+        Check(
+            f"{path.name}: the lower row number of a pair sits North or East",
+            seats["pairs"] > 0 and seats["exchanged"] == 0,
+            f"{seats['exchanged']:,} of {seats['pairs']:,} pairs exchanged, {seats['other']:,} with another name or number",
+        ),
+        Check(
+            f"{players_table.name}: ACBL's mark '(swap names)' agrees with the row numbers",
+            marks["wrong"] == 0,
+            f"{marks['wrong']:,} of {marks['marks']:,} marks on the higher row number",
+        ),
+        Check(
+            "2b: the same club seats whatever the order of the rows",
+            same,
+            f"{runs[0][0].height:,} pairs, rows in three orders",
+        ),
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=pathlib.Path, default=pathlib.Path("e:/bridge/data/acbl"))
@@ -271,7 +351,8 @@ def main() -> int:
     d = args.data_dir
     plan: list[tuple[pathlib.Path, Callable[[pathlib.Path], list[Check]]]] = [
         (d / "acbl_club_board_results_augmented_step1.parquet", lambda p: check_board_results(p, club=True)),
-        (d / "acbl_club_board_results_augmented.parquet", lambda p: check_board_results(p, club=True)),
+        (d / "acbl_club_board_results_augmented.parquet",
+         lambda p: check_board_results(p, club=True) + check_club_seats(p, d / "club_results_parquet" / "players.parquet")),
         (d / "acbl_tournament_board_results_augmented.parquet", lambda p: check_board_results(p, club=False)),
         (d / "acbl_club_elo_ratings.parquet", check_board_elo),
         (d / "acbl_tournament_elo_ratings.parquet", check_board_elo),

@@ -90,6 +90,44 @@ def drop_out_of_range_pct(df: pl.DataFrame, label: str) -> pl.DataFrame:
     return kept
 
 
+# ACBL's mark behind a player's name, see club_players_by_seat.
+_SWAP_MARK = r'\s*\(swap names\)\s*$'
+
+
+def club_players_by_seat(players: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """(N-S lookup, E-W lookup): pair_summary_id -> number, name and masterpoints of both partners.
+
+    ACBL numbers the two players of a pair in seat order: the lower player_id sits North or East.
+    The order of the rows does not say it, because 1b's merge may return them in any order. Until
+    2026-12-25 the rows were taken as they came: half of the club pairs had their seats exchanged,
+    other pairs in every run, and with the seats the declarer and the opening leader.
+
+    ACBL's pages before 10 January 2023 list some pairs the other way round. ACBL marks exactly
+    those, with '(swap names)' behind the name of the player who sits North or East (4,180,686 of
+    19.9 million pairs). So the mark must stand on the lower player_id of its pair. The step says
+    how many don't, and takes the mark off the names.
+    """
+    players = players.sort('player_id')
+    marked = pl.col('player_name').str.contains(_SWAP_MARK).fill_null(False)
+    lower_id = pl.col('pair_summary_id').is_first_distinct()
+    marks, wrong = players.select(marked.sum().alias('marks'), (marked & ~lower_id).sum().alias('wrong')).row(0)
+    print(f"Players marked '(swap names)' by ACBL: {marks:,}; {wrong:,} of them not on the lower player_id of their pair")
+    if wrong:
+        print(f"WARNING: seats and ACBL's mark disagree for {wrong:,} pairs, see club_players_by_seat")
+    players = players.with_columns(pl.col('player_name').str.replace(_SWAP_MARK, ''))
+
+    def seat(keep: str, letter: str) -> pl.DataFrame:
+        return players.unique(subset=['pair_summary_id'], keep=keep).select(
+            'pair_summary_id',
+            *[pl.col(c).alias(f'{c}_{letter}') for c in ('player_number', 'player_name', 'mp_total')],
+        )
+
+    return (
+        seat('first', 'n').join(seat('last', 's'), on='pair_summary_id'),
+        seat('first', 'e').join(seat('last', 'w'), on='pair_summary_id'),
+    )
+
+
 def pair_summary_seats(pair_summaries: pl.DataFrame, players: pl.DataFrame, one_winner: bool = False) -> tuple[pl.DataFrame, pl.DataFrame]:
     """(N-S lookup, E-W lookup): section_id, pair_number -> pair_summary_id.
 
@@ -335,41 +373,7 @@ def club_board_results_clean(one_winner: bool = False):
     
     # Process players
     print("Processing players...")
-    players = dfs_adbc['players']
-    # remove '(swap names)' suffix that's in some player names. Appears to be legacy garbage.
-    players = players.with_columns(
-        pl.col('player_name').str.replace(r'\s*\(swap names\)\s*$', '', literal=False)
-    )
-    keep_cols_ns = ['pair_summary_id', 'player_number', 'player_name', 'mp_total']
-    keep_cols_ew = ['pair_summary_id', 'player_number', 'player_name', 'mp_total']
-    
-    player_n = (
-        players.unique(subset=['pair_summary_id'], keep='first')
-        .select(keep_cols_ns)
-        .rename({'player_number': 'player_number_n', 'player_name': 'player_name_n', 'mp_total': 'mp_total_n'})
-    )
-    player_s = (
-        players.unique(subset=['pair_summary_id'], keep='last')
-        .select(keep_cols_ns)
-        .rename({'player_number': 'player_number_s', 'player_name': 'player_name_s', 'mp_total': 'mp_total_s'})
-    )
-    player_e = (
-        players.unique(subset=['pair_summary_id'], keep='first')
-        .select(keep_cols_ew)
-        .rename({'player_number': 'player_number_e', 'player_name': 'player_name_e', 'mp_total': 'mp_total_e'})
-    )
-    player_w = (
-        players.unique(subset=['pair_summary_id'], keep='last')
-        .select(keep_cols_ew)
-        .rename({'player_number': 'player_number_w', 'player_name': 'player_name_w', 'mp_total': 'mp_total_w'})
-    )
-    
-    assert len(set([player_n.height, player_s.height, player_e.height, player_w.height])) == 1
-    del players, keep_cols_ns, keep_cols_ew
-    
-    players_ns = player_n.join(player_s, on='pair_summary_id')
-    players_ew = player_e.join(player_w, on='pair_summary_id')
-    del player_n, player_s, player_e, player_w
+    players_ns, players_ew = club_players_by_seat(dfs_adbc['players'])
     
     # Join sessions
     print("Joining sessions...")

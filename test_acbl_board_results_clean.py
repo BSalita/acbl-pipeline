@@ -1,3 +1,5 @@
+import contextlib
+import io
 import sqlite3
 import unittest
 
@@ -5,6 +7,7 @@ import polars as pl
 
 from acbl_sql_to_board_results_clean import (
     attach_pair_summary_ids,
+    club_players_by_seat,
     drop_out_of_range_pct,
     get_club_schemas,
     pair_id_list,
@@ -60,6 +63,56 @@ class ClubPlayersSqlTests(unittest.TestCase):
         )
         numbers = [row[2] for row in con.execute(sql_selects_d["players"] + " ORDER BY id")]
         self.assertEqual(numbers, [2663279, None, None])
+
+
+class ClubSeatTests(unittest.TestCase):
+    # ACBL numbers the players in seat order: the lower player_id of a pair sits North or East.
+    PLAYERS = pl.DataFrame(
+        [
+            (101, 1, "11", "First One", 1.0), (102, 1, "12", "Second One", 2.0),
+            (107, 2, None, "First Two (swap names)", 3.0), (109, 2, "22", "Second Two", 4.0),
+            (103, 3, "31", "First Three", 5.0), (104, 3, "32", "Second Three", 6.0),
+        ],
+        schema=["player_id", "pair_summary_id", "player_number", "player_name", "mp_total"], orient="row",
+    )
+
+    def seats(self, players):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ns, ew = club_players_by_seat(players)
+        return ns.sort("pair_summary_id"), ew.sort("pair_summary_id"), out.getvalue()
+
+    def test_the_order_of_the_rows_does_not_matter(self):
+        expected = [
+            (1, "11", "First One", 1.0, "12", "Second One", 2.0),
+            (2, None, "First Two", 3.0, "22", "Second Two", 4.0),
+            (3, "31", "First Three", 5.0, "32", "Second Three", 6.0),
+        ]
+        orders = [self.PLAYERS, self.PLAYERS.reverse()] + [
+            self.PLAYERS.sample(fraction=1.0, shuffle=True, seed=seed) for seed in range(8)
+        ]
+        for players in orders:
+            ns, ew, _ = self.seats(players)
+            self.assertEqual(ns.rows(), expected)
+            self.assertEqual(ew.rows(), expected)
+        self.assertEqual(ns.columns, [
+            "pair_summary_id", "player_number_n", "player_name_n", "mp_total_n",
+            "player_number_s", "player_name_s", "mp_total_s",
+        ])
+        self.assertEqual([c[-2:] for c in ew.columns[1:]], ["_e"] * 3 + ["_w"] * 3)
+
+    def test_the_step_says_whether_acbls_mark_agrees(self):
+        text = self.seats(self.PLAYERS)[2]
+        self.assertIn("by ACBL: 1; 0 of them", text)
+        self.assertNotIn("WARNING", text)
+        other = self.PLAYERS.with_columns(
+            pl.when(pl.col("player_id") == 104).then(pl.lit("Second Three (swap names)"))
+            .otherwise("player_name").alias("player_name")
+        )
+        ns, _, text = self.seats(other)
+        self.assertIn("by ACBL: 2; 1 of them", text)
+        self.assertIn("WARNING", text)
+        self.assertEqual(ns["player_name_s"].to_list(), ["Second One", "Second Two", "Second Three"])
 
 
 class OneWinnerSectionTests(unittest.TestCase):

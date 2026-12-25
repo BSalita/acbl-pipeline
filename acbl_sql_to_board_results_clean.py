@@ -680,6 +680,41 @@ def join_tournament_sides(brs_df: pl.DataFrame) -> pl.DataFrame:
     return joined.drop('_section', 'opponent_pair_number', 'opponent_pair_names')
 
 
+def one_winner_sides(brs_df: pl.DataFrame) -> pl.DataFrame:
+    """ACBL's result lines, with the E-W side of one-winner (Howell) sections read from its web pages.
+
+    The pages list every pair of such a section under N-S and mark the scores it made sitting E-W. The
+    reader could not read these: it called the line N-S and left the score empty. So no result had an E-W
+    line, and until 2026-12-25 all 484 of these sections were lost, among them every one-winner section
+    since 2026-08-15. Where one of a result's two lines has a score and the other has none, the other is
+    the E-W line. It gets the opposite score, with the star that ACBL's API puts there ("-420*").
+    """
+    empty = pl.col('score').is_null() & pl.col('contract').ne('')
+    sessions = brs_df.filter(empty)['session_id'].unique()
+    lines = (
+        brs_df.with_row_index('_row')
+        .filter(pl.col('session_id').is_in(sessions.implode()) & pl.col('orientation').eq('N-S'))
+        .with_columns(
+            pl.col('board_result_id').str.split('-').list.slice(0, 4).list.join('-').alias('_section'),
+            pl.col('score').cast(pl.Int32, strict=False).alias('_ns_score'),
+        )
+    )
+    result = ['_section', 'board_number', 'contract', 'declarer']
+    scored = (
+        lines.filter(pl.col('_ns_score').is_not_null())
+        .group_by(*result, pl.col('opponent_pair_number').alias('pair_number'), pl.col('pair_number').alias('opponent_pair_number'))
+        .agg(pl.col('_ns_score').first(), pl.col('_ns_score').n_unique().alias('_scores'))
+        .filter(pl.col('_scores') == 1)
+    )
+    lines = lines.filter(empty).drop('_ns_score')
+    ew = lines.join(scored, on=[*result, 'pair_number', 'opponent_pair_number'])
+    print(f"One-winner sections from ACBL's pages: {ew.height:,} lines are E-W; {lines.height - ew.height:,} lines without a score stay out")
+    return brs_df.with_columns(
+        brs_df['orientation'].scatter(ew['_row'], 'E-W'),
+        brs_df['score'].scatter(ew['_row'], (-ew['_ns_score']).cast(pl.String) + '*'),
+    )
+
+
 def tournament_scores(brs_df: pl.DataFrame) -> pl.DataFrame:
     """score_ns and score_ew of the joined tournament results as numbers. A passed-out board scores 0.
 
@@ -733,7 +768,7 @@ def tournament_board_results_clean():
         (pl.col('percentage') / 100).cast(pl.Float32).alias('percentage'),
     )
 
-    brs_df = join_tournament_sides(brs_df)
+    brs_df = join_tournament_sides(one_winner_sides(brs_df))
 
     for col in brs_df.columns:
         if col.endswith('_ew'):

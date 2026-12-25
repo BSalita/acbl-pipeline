@@ -148,6 +148,22 @@ class LiveTournamentParseTests(unittest.TestCase):
         self.assertEqual(row["pair_acbl"], [3402819, 4692195])
         self.assertEqual(row["opponent_pair_names"], ["Daryl Sallaz", "Tony Cardoni"])
 
+    def test_a_star_marks_the_scores_of_a_one_winner_pair_sitting_e_w(self) -> None:
+        """All pairs of such a section have an N in their address."""
+        url = "/event/2604346/1001/1/scores/A/N/7"
+        for minus, plus, contract, expected in (
+            ("-790*", "", "4", ("E-W", "-790*")),
+            ("", "100*", "4", ("E-W", "100*")),
+            ("-790", "", "4", ("N-S", -790)),
+            ("", "", "", ("N-S", "PASS")),
+        ):
+            page = SCORE_EW.replace("<td></td><td>-790</td>", f"<td>{plus}</td><td>{minus}</td>")
+            if not contract:
+                page = page.replace('4<span class="spades symbol contract"></span>x', "")
+            with self.subTest(minus=minus, plus=plus):
+                row = parse_scorecard(page, page_url=url)["rows"][0]
+                self.assertEqual((row["orientation"], row["score"]), expected)
+
     def test_session_payload_has_both_orientations(self) -> None:
         payload = build_session_payload(
             "2604346-1001-1",

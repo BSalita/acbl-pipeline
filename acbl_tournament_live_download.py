@@ -520,8 +520,11 @@ def parse_scorecard(page_html: str, page_url: str = "") -> dict[str, Any]:
         if "vs" not in vs_attrs:
             continue
         contract = _contract_from_cell(contract_cell[1])
-        plus_n = _number(_text(plus[1]))
-        minus_n = _number(_text(minus[1]))
+        plus_text, minus_text = _text(plus[1]), _text(minus[1])
+        # One-winner sections list every pair under N-S; a star marks the scores it made sitting E-W ("-420*").
+        starred = "*" in plus_text + minus_text
+        plus_n = _number(plus_text.replace("*", ""))
+        minus_n = _number(minus_text.replace("*", ""))
         if plus_n is not None:
             score: int | float | str | None = plus_n
         elif minus_n is not None:
@@ -530,6 +533,8 @@ def parse_scorecard(page_html: str, page_url: str = "") -> dict[str, Any]:
             score = "PASS"
         else:
             score = None
+        if starred and score not in (None, "PASS"):
+            score = f"{score}*"     # as in ACBL's API: step 2b reads it
         opponent = _text(vs_html)
         opp_match = re.match(r"(\d+)\s*-\s*(.*)", opponent)
         opp_names = opp_match.group(2) if opp_match else opponent
@@ -537,7 +542,7 @@ def parse_scorecard(page_html: str, page_url: str = "") -> dict[str, Any]:
         rows.append(
             {
                 "board_number": int(board_match.group(1)),
-                "orientation": pair.get("orientation") or "N-S",
+                "orientation": "E-W" if starred else pair.get("orientation") or "N-S",
                 "contract": contract,
                 "declarer": _text(by[1]).upper()[:1],
                 "score": score,

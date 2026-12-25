@@ -13,6 +13,7 @@ from acbl_sql_to_board_results_clean import (
     get_tournament_schemas,
     join_tournament_sides,
     clear_one_winner_directions,
+    one_winner_sides,
     pair_id_list,
     pair_summary_seats,
     superseded_club_games,
@@ -102,6 +103,47 @@ class TournamentJoinTests(unittest.TestCase):
         out = self.join({"ns": self.PLAIN, "ew": self.EAST}, {"ns": self.PLAIN, "ew": self.EAST, "section": "B", "score": "450"})
         self.assertEqual(sorted(out.select("board_result_id", "score", "board_result_id_ew", "score_ew").rows()), [
             ("2601001-1A-1-A-1", "420", "2601001-1A-1-A-2", "-420"), ("2601001-1A-1-B-3", "450", "2601001-1A-1-B-4", "-450")])
+
+
+class OneWinnerPagesTests(unittest.TestCase):
+    A, B, C = (1, "Ann Alder", "Bob Birch"), (2, "Cat Cedar", "Dan Elm"), (3, "Eve Fir", "Flo Gum")
+    RESULTS = {"ns": A, "ew": B}, {"ns": B, "ew": C, "board": 2, "score": "-100"}, {"ns": C, "ew": A, "board": 3}
+
+    def as_the_pages_have_it(self, *results: dict) -> tuple[pl.DataFrame, pl.DataFrame]:
+        """The lines as ACBL's API gives them, and as the reader of the pages left them: every line N-S, no score with a star."""
+        ew = pl.col("orientation") == "E-W"
+        api = tournament_lines(*results).with_columns(
+            pl.when(ew).then(pl.col("score").str.replace("^--", "") + "*").otherwise("score").alias("score"))
+        return api, api.with_columns(pl.lit("N-S").alias("orientation"), pl.when(~ew).then("score").alias("score"))
+
+    def test_the_line_without_a_score_is_the_e_w_line(self) -> None:
+        api, pages = self.as_the_pages_have_it(*self.RESULTS)
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            self.assertEqual(join_tournament_sides(pages).height, 0)
+            repaired = one_winner_sides(pages)
+            out = join_tournament_sides(repaired)
+            self.assertTrue(one_winner_sides(api).equals(api))
+        self.assertTrue(repaired.equals(api))
+        self.assertEqual(out.select("pair_number", "pair_number_ew", "score", "score_ew").rows(),
+                         [(1, 2, "420", "-420*"), (2, 3, "-100", "100*"), (3, 1, "420", "-420*")])
+        self.assertIn("3 lines are E-W; 0 lines", said.getvalue())
+
+    def test_a_side_that_nothing_tells_stays_as_it_is(self) -> None:
+        _, pages = self.as_the_pages_have_it(self.RESULTS[0])
+        n_s = pl.col("score").is_not_null()
+        for change in (
+            pl.lit(None, pl.String).alias("score"),                                         # no score on either line
+            pl.lit("420").alias("score"),                                                   # one on both
+            pl.lit("PASS").alias("score"),
+            pl.when(n_s).then(pl.lit("5 S")).otherwise("contract").alias("contract"),       # not the same result
+            pl.when(n_s).then(pl.lit("2601001-1A-1-B-1")).otherwise("board_result_id").alias("board_result_id"),
+        ):
+            with self.subTest(change=str(change)), contextlib.redirect_stdout(io.StringIO()):
+                lines = pages.with_columns(change)
+                self.assertTrue(one_winner_sides(lines).equals(lines))
+        two = pl.concat([pages, pages.filter(n_s).with_columns(pl.lit("450").alias("score"))])      # two different N-S scores
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(one_winner_sides(two).equals(two))
 
 
 class TournamentScoreTests(unittest.TestCase):

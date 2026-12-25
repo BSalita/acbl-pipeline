@@ -64,6 +64,7 @@ from mlBridge.mlBridgeAcblPostmortemLib import (  # noqa: E402
 )
 
 from mlBridge.mlBridgeApiCommon import run_duckdb_sql  # noqa: E402
+import acbl_both_ways as both_ways  # noqa: E402
 from acbl_results_columns import postmortem_view, session_view  # noqa: E402
 
 ACBL_ORIGIN = "https://my.acbl.org"
@@ -2389,6 +2390,7 @@ def _historical_tournament_player_sessions(
             .when(is_ew).then(pl.col("Pct_EW"))
             .otherwise(None).alias("score")
         ),
+        pl.when(is_ns).then(pl.lit("NS")).otherwise(pl.lit("EW")).alias("sides"),
     ]
     frame = _collect_retry(
         lazy.filter(is_ns | is_ew)
@@ -2398,6 +2400,7 @@ def _historical_tournament_player_sessions(
             pl.col("Date").first(),
             pl.col("event_name").first(),
             pl.col("score").mean(),
+            pl.col("sides").unique(),
         )
         .sort("Date", descending=True)
     )
@@ -2419,6 +2422,10 @@ def _historical_tournament_player_sessions(
             "unavailable_reason": None,
             "details_url": _tournament_results_url(str(row["session_id"])),
             "listing_source": "historical tournament augmented parquet",
+            **(
+                {"unavailable_reason": both_ways.REASON, "no_report": both_ways.LISTED}
+                if both_ways.leaves_out(row["sides"]) else {}
+            ),
         }
         for row in frame.to_dicts()
     ]
@@ -2542,7 +2549,6 @@ def tournament_player_sessions(
                 "tournament_name": official.get("tournament_name"),
                 "session": official.get("session"),
                 "event_type": official.get("event_type") or row.get("event_type"),
-                "unavailable_reason": None,
             }
         else:
             row = {
@@ -2690,13 +2696,44 @@ def _raise_if_no_report(
     return new_page
 
 
+def _raise_if_both_directions(results: pl.DataFrame, session_id: str, player_id: str) -> None:
+    """Say why a player who sat both ways in a tournament session has no report. results: all tables of the session."""
+    pid = str(player_id).strip()
+    boards = pl.concat([
+        results.filter(pl.col(f"Player_ID_{seat}").cast(pl.String).str.strip_chars() == pid).select(
+            pl.lit(side).alias("side"), pl.col(f"Player_Name_{seat}").alias("name"), pl.col(f"Pct_{side}").alias("share"))
+        for side in ("NS", "EW") for seat in side
+    ])
+    if both_ways.leaves_out(boards["side"]):
+        listing = _cached_tournament_listing(pid, session_id) or {}
+        raise ClubApiError(
+            both_ways.sentence(_given_name_first(boards["name"][0]), boards["share"].drop_nulls(), listing.get("score")),
+            status_code=422,
+            hint=f"{NO_REPORT_HINT}{both_ways.REASON}",
+        )
+
+
 def session_augmented_parquet(
     session_id: str,
     player_id: Optional[str] = None,
     refresh: bool = False,
     allow_build: bool = True,
 ) -> Tuple[bytes, Dict[str, Any]]:
-    """Resolve a complete postmortem without involving Streamlit."""
+    """Resolve a complete postmortem without involving Streamlit. A player without a report gets the reason instead."""
+    payload, meta = _session_parquet(session_id, player_id, refresh, allow_build)
+    if player_id and meta["kind"] == "tournament":
+        columns = ["Pct_NS", "Pct_EW", *(f"Player_{what}_{seat}" for what in ("ID", "Name") for seat in "NESW")]
+        _raise_if_both_directions(pl.read_parquet(io.BytesIO(payload), columns=columns), str(session_id), player_id)
+    return payload, meta
+
+
+def _session_parquet(
+    session_id: str,
+    player_id: Optional[str],
+    refresh: bool,
+    allow_build: bool,
+) -> Tuple[bytes, Dict[str, Any]]:
+    """The published session, the stored postmortem or a new one."""
     sid = str(session_id)
     historical = _historical_augmented_parquet(sid)
     if historical is not None:
@@ -2837,7 +2874,7 @@ _POSTMORTEM_BOARD_COLUMNS = [
 _POSTMORTEM_CONTEXT_COLUMNS = [
     "section_name", "Date", "Declarer_ID", "Declarer_Direction",
     "result", "tricks_taken",
-    "Pair_Number_NS", "Pair_Number_EW",
+    "Pair_Number_NS", "Pair_Number_EW", "Pct_NS", "Pct_EW",
     *(f"Player_ID_{seat}" for seat in "NESW"),
     *(f"Player_Name_{seat}" for seat in "NESW"),
 ]
@@ -3089,6 +3126,7 @@ def postmortem_boards(
             frame = _normalize_postmortem_frame(frame)
             if source_meta.get("kind") == "tournament":
                 _record_tournament_parquet_query(session_id, True)
+                _raise_if_both_directions(frame, session_id, player_id)
             else:
                 _record_club_parquet_query(session_id, True)
             frame, player_meta = _personalize_postmortem(frame, player_id)
@@ -3196,6 +3234,7 @@ def postmortem_schema(
             context = _normalize_postmortem_frame(context)
             if source_meta.get("kind") == "tournament":
                 _record_tournament_parquet_query(session_id, True)
+                _raise_if_both_directions(context, session_id, player_id)
             else:
                 _record_club_parquet_query(session_id, True)
             _context, player_meta = _personalize_postmortem(

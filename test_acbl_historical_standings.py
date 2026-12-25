@@ -64,10 +64,17 @@ class StandingsTests(unittest.TestCase):
             "player_name_2": "B Last", "percentage": None, "pair_direction": "NS", "boards_played": 22, "boards_in_board_results": 0, "adjustment": -2.0})
         self.assertEqual(table.row(0)[2:6], ("1020", "1021", "name 1020", "name 1021"))
         self.assertIn("official", source)
-        lists["pair_summaries"] = lists["pair_summaries"].head(5)       # a list that is older than the file
-        table, source = standings()
-        self.assertEqual(table["percentage"].to_list(), [75.0, 25.0, 25.0, 75.0])
-        self.assertIn("Mean", source)
+        official = lists["pair_summaries"]
+        for why, pairs in (
+            ("older than the file", official.head(5)),
+            ("a game in IMPs", official.with_columns(percentage=pl.lit("0.00"))),
+            ("no percentages", official.with_columns(percentage=pl.lit(None, dtype=pl.String))),
+        ):
+            lists["pair_summaries"] = pairs
+            table, source = standings()
+            with self.subTest(why=why):
+                self.assertEqual(table["percentage"].to_list(), [75.0, 25.0, 25.0, 75.0])
+                self.assertIn("Mean", source)
 
 
 if __name__ == "__main__":

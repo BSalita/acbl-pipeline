@@ -3549,12 +3549,15 @@ def _official_pair_summaries(frame: pl.DataFrame, section_ids: Iterable[Any]) ->
 
     The historical file has no boards without a contract or a deal. So the mean of a pair's boards there is not its
     result, and a pair can be missing there. boards_in_board_results counts the boards that are there.
-    None when ACBL's list of pairs is not here, or older than the file.
+    None when ACBL's list of pairs is not here, is older than the file, or has no percentages: 0.00 for every pair,
+    as in a game that is scored in cross-IMPs.
     """
     pairs = _collect_parquet_rows(
         "pair_summaries", "section_id", section_ids,
         ("id", "section_id", "pair_number", "direction", "percentage", "boards_played", "adjustment"))
     if pairs is None or not {"ns_pair_summary_id", "ew_pair_summary_id", "section_name"}.issubset(frame.columns):
+        return None
+    if not (pairs["percentage"] > 0).any():
         return None
     seated = pl.concat([
         frame.select(

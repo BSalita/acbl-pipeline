@@ -637,6 +637,12 @@ def _unified_utf8_schema(schemas: Sequence[List[List[str]]]) -> Optional[pl.Sche
     return pl.Schema({c: (pl.String if d == "String" else pl.Null) for c, d in unified.items()})
 
 
+def _superseded_rows(lf: pl.LazyFrame) -> pl.Series:
+    """Row numbers of the rows whose id comes again further down: the later file holds the newer copy."""
+    ids = lf.select("id").with_row_index("_row").collect(engine="streaming")
+    return ids.filter(~pl.col("id").is_last_distinct())["_row"]
+
+
 def _merge_table_shards(
     parts_by_table: Dict[str, List[pathlib.Path]],
     parquet_dir: pathlib.Path,
@@ -646,6 +652,8 @@ def _merge_table_shards(
     """
     Merge each table's shards (given in global file order) into
     parquet_dir/{table}.parquet. Tables in skip_tables are left as they are.
+    Of rows with the same id the last one stays, and the rows keep the order
+    of the files: a table is then half the size, and the same in every run.
     schemas_by_table holds each part's schema (else read from the files).
     Returns {table: rows} for tables written.
     """
@@ -681,7 +689,11 @@ def _merge_table_shards(
             lazy = [pl.scan_parquet(str(p)) for p in parts]
             lf = pl.concat(lazy, how="diagonal_relaxed")
         if "id" in lf.collect_schema().names():
-            lf = lf.unique(subset=["id"], keep="last")
+            # The same as lf.unique(subset=["id"], keep="last", maintain_order=True), which
+            # polars 2.0 runs with the whole table in memory. This holds only the ids.
+            old_rows = _superseded_rows(lf)
+            if len(old_rows):
+                lf = lf.with_row_index("_row").filter(~pl.col("_row").is_in(old_rows.implode())).drop("_row")
         out = parquet_dir.joinpath(f"{table}.parquet")
         # Prefer streaming sink to avoid holding the full table in the parent.
         try:
@@ -867,7 +879,7 @@ def _decode_manifest_chunks(manifest: dict) -> Dict[str, dict]:
 def _parts_hash(parts: Sequence[pathlib.Path], code_fp: str) -> str:
     """Identifies a merged table: its shard list (content-addressed) + code."""
     h = hashlib.sha256(code_fp.encode("utf-8"))
-    for fn in (_merge_table_shards, _unified_utf8_schema):
+    for fn in (_merge_table_shards, _superseded_rows, _unified_utf8_schema):
         h.update(inspect.getsource(fn).encode("utf-8"))
     for p in parts:
         h.update(p.as_posix().encode("utf-8") + b"\n")

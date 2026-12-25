@@ -55,8 +55,11 @@ from mlBridge.mlBridgeAcblLib import (  # noqa: E402
     resolve_acbl_browser_profile_dir,
 )
 from mlBridge.mlBridgeAcblPostmortemLib import (  # noqa: E402
+    NoReport,
     build_club_postmortem,
     build_tournament_postmortem,
+    why_no_club_report,
+    why_no_report_for_type,
 )
 
 from mlBridge.mlBridgeApiCommon import run_duckdb_sql  # noqa: E402
@@ -81,6 +84,8 @@ HANDOFF_TTL_S = 6 * 60 * 60
 HANDOFF_MAX_CHARS = 12_000_000
 HANDOFF_MAX_TOTAL_BYTES = 500_000_000  # all handed-over pages together
 HANDOFF_SOURCE = "browser handoff"
+# An error with this hint is the answer: there is no report for this game, and the text says why.
+NO_REPORT_HINT = "unavailable_reason="
 _HANDOFF_URL_RE = re.compile(
     r"^https://my\.acbl\.org/club-results/(?:(?P<kind>my-results|details)/)?(?P<id>[1-9][0-9]{0,11})/?$",
     re.IGNORECASE,
@@ -2599,6 +2604,24 @@ def _with_tournament_listing_meta(
     }
 
 
+def _no_report_error(why: NoReport) -> ClubApiError:
+    """The sentence for the reader. The hint tells the callers that it is an answer and no failure."""
+    return ClubApiError(str(why), status_code=422, hint=f"{NO_REPORT_HINT}{why.reason}")
+
+
+def _raise_if_no_report(session_id: str, player_id: str) -> None:
+    """Say why a club game has no report when its saved page or ACBL's lists show it. Fetches nothing."""
+    try:
+        tables, _meta = session_dataframes(session_id, allow_live=False)
+    except ClubApiError as exc:
+        if str(exc.hint).startswith(NO_REPORT_HINT):
+            raise
+        tables = _club_game_lists(session_id)
+    why = why_no_club_report(tables, player_id)
+    if why is not None:
+        raise _no_report_error(why)
+
+
 def session_augmented_parquet(
     session_id: str,
     player_id: Optional[str] = None,
@@ -2637,6 +2660,8 @@ def session_augmented_parquet(
                 "kind": _session_kind(sid),
                 "fetched_at": _file_mtime_iso(cache_file),
             }
+    if _session_kind(sid) == "club" and not (refresh and allow_build):
+        _raise_if_no_report(sid, pid)
     if not allow_build:
         raise ClubApiError(
             f"Session {sid} is absent from historical augmented parquet and API cache",
@@ -2692,7 +2717,7 @@ def session_augmented_parquet(
                                 f"(event_type={event_type})"
                             ),
                             status_code=422,
-                            hint="unavailable_reason=no_board_results",
+                            hint=f"{NO_REPORT_HINT}no_board_results",
                         )
                 data, live_source = tournament_session_data(
                     sid, refresh=refresh)
@@ -2703,6 +2728,8 @@ def session_augmented_parquet(
                 )
         except ClubApiError:
             raise
+        except NoReport as why:
+            raise _no_report_error(why) from why
         except Exception as exc:
             raise ClubApiError(
                 f"Could not build postmortem for session {sid}: {exc}",
@@ -3242,16 +3269,38 @@ def _restore_parquet_types(table: str, frame: pl.DataFrame) -> pl.DataFrame:
 
 
 def _collect_parquet_rows(
-    table: str, column: str, values: Iterable[Any]
+    table: str, column: str, values: Iterable[Any], columns: Iterable[str] = ()
 ) -> Optional[pl.DataFrame]:
+    """The rows with one of these values in column. columns: read only these, which takes half the time."""
     lazy = _parquet_scan(table)
     wanted = [str(value) for value in values if value not in (None, "")]
-    if lazy is None or not wanted or column not in lazy.collect_schema().names():
+    if lazy is None or not wanted or column not in (names := lazy.collect_schema().names()):
         return None
-    frame = _collect_retry(
-        lazy.filter(pl.col(column).cast(pl.Utf8).is_in(wanted))
-    )
+    rows = lazy.filter(pl.col(column).cast(pl.Utf8).is_in(wanted))
+    frame = _collect_retry(rows.select([name for name in columns if name in names]) if columns else rows)
     return _restore_parquet_types(table, frame) if frame is not None else None
+
+
+def _club_game_lists(session_id: str) -> Dict[str, pl.DataFrame]:
+    """A club game's event, sections, pairs and players from ACBL's lists, as far as why_no_club_report asks for them.
+
+    The live server has these lists for every past game, the board results only in the published file.
+    """
+    tables: Dict[str, pl.DataFrame] = {}
+    ids: List[Any] = [session_id]
+    for name, table, column, *others in (
+        ("event", "events", "id", "type", "winner_type"),
+        ("sessions", "sessions", "event_id", "id", "hand_record_id"),
+        ("sections", "sections", "session_id", "id", "name"),
+        ("pair_summaries", "pair_summaries", "section_id", "id", "pair_number", "direction", "percentage"),
+        ("players", "players", "pair_summary_id", "id", "id_number"),
+    ):
+        rows = _collect_parquet_rows(table, column, ids, (column, *others))
+        if rows is None or rows.is_empty():
+            break
+        tables[name] = rows
+        ids = rows["id"].to_list()
+    return tables
 
 
 def session_frames_from_parquet(
@@ -3370,6 +3419,9 @@ def session_frames_from_json(data: Dict[str, Any]) -> Dict[str, pl.DataFrame]:
     for name, path in _NESTED_SESSION_TABLES.items():
         dfs[name] = _normalize_path(data, path)
     if "board_results" not in dfs or dfs["board_results"].is_empty():
+        why = why_no_report_for_type(data.get("type"))
+        if why is not None:
+            raise _no_report_error(why)
         raise ClubApiError(
             "Could not build tables for this session",
             status_code=422,

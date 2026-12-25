@@ -2,9 +2,12 @@
 
     .venv\\Scripts\\python.exe test_masterpoints_as_of.py   (or pytest, where installed)
 """
+import pathlib
+import tempfile
+
 import polars as pl
 
-from acbl_sql_to_board_results_clean import add_club_masterpoints_as_of
+from acbl_sql_to_board_results_clean import add_club_masterpoints_as_of, read_club_masterpoints
 
 
 def _club():
@@ -46,7 +49,22 @@ def test_rows_and_columns_kept():
     assert out["MasterPoints_N"].dtype == pl.Float32
 
 
+def test_masterpoints_come_from_the_games_whose_pairs_have_a_direction():
+    with tempfile.TemporaryDirectory() as folder:
+        def table(name, columns, *rows):
+            pl.DataFrame(rows, schema=columns, orient="row").write_parquet(pathlib.Path(folder, f"{name}.parquet"))
+        table("sessions", ["id", "game_date"], ("50", "2020-05-01 00:00:00"), ("51", "2021-06-01 00:00:00"))
+        table("sections", ["id", "session_id"], ("7", "50"), ("8", "51"))
+        table("pair_summaries", ["id", "section_id", "direction"], ("1", "7", "NS"), ("2", "7", "EW"), ("3", "8", None))
+        table("players", ["id", "pair_summary_id", "id_number", "mp_total"],
+              ("11", "1", "1001", "150.25"), ("12", "1", "0", "0"), ("13", "2", "1002", None), ("14", "2", None, "7"), ("15", "3", "1001", "200"))
+        out = read_club_masterpoints(folder)
+    assert out.schema == {"Player_ID": pl.Int32, "MasterPoints": pl.Float32, "Date": pl.String}
+    assert sorted(out.rows()) == [(1001, 150.25, "2020-05-01 00:00:00"), (1002, None, "2020-05-01 00:00:00")]
+
+
 if __name__ == "__main__":
     test_values_are_as_of_the_session_date()
     test_rows_and_columns_kept()
-    print("2 passed")
+    test_masterpoints_come_from_the_games_whose_pairs_have_a_direction()
+    print("3 passed")

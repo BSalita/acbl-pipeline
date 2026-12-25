@@ -238,7 +238,6 @@ if errorlevel 1 goto :error
 :: ---- 2b ----
 :: READS:  acbl/club_results_parquet/{events,board_results,boards,...}.parquet
 ::         acbl/tournament_results_parquet/{event,board_results,sections}.parquet
-::         acbl/acbl_club_board_results_cleaned.parquet  (for tournament enrichment)
 :: WRITES: acbl/acbl_club_board_results_cleaned.parquet
 ::         acbl/acbl_tournament_board_results_cleaned.parquet
 :: TIME:   MEASURED 2026-11-12 20:33-20:49: 953s (16m). Club 407s

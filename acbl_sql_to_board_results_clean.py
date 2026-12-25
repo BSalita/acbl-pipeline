@@ -517,6 +517,23 @@ def _as_date(df: pl.DataFrame, col: str) -> pl.Expr:
     return pl.col(col).cast(pl.Date)
 
 
+def read_club_masterpoints(parquet_dir: str) -> pl.DataFrame:
+    """Player_ID, MasterPoints and Date of the players of every club game, for add_club_masterpoints_as_of.
+
+    Read from ACBL's tables and not from the cleaned results, so a game that the club half leaves out
+    still says what its players had that day. Until 2026-12-25 the cleaned results were read; their
+    games are the ones that give each pair a direction, and those are taken here, too.
+    """
+    return read_parquet_query(
+        parquet_dir,
+        "SELECT CAST(id_number AS INTEGER) AS Player_ID, CAST(mp_total AS REAL) AS MasterPoints, game_date AS Date "
+        "FROM players JOIN pair_summaries ON pair_summaries.id = players.pair_summary_id "
+        "JOIN sections ON sections.id = pair_summaries.section_id JOIN sessions ON sessions.id = sections.session_id "
+        "WHERE pair_summaries.direction IS NOT NULL",
+        {'Player_ID': pl.Int32, 'MasterPoints': pl.Float32, 'Date': pl.String},
+    ).filter(pl.col('Player_ID') != 0)
+
+
 def add_club_masterpoints_as_of(brs_df: pl.DataFrame, club_players: pl.DataFrame) -> pl.DataFrame:
     """Add MasterPoints_{N,E,S,W} to tournament rows from club results.
 
@@ -766,37 +783,15 @@ def tournament_board_results_clean():
     
     # Enrich tournament data with club's MasterPoints
     print("Enriching tournament data with club MasterPoints (takes 1 minute)...")
-    acbl_board_results_filename = f'acbl_club_board_results_cleaned.parquet'
-    acbl_board_results_file = acblPath.joinpath(acbl_board_results_filename)
-    
-    if acbl_board_results_file.exists():
-        club_df = pl.read_parquet(acbl_board_results_file)
-        print(f"Loaded {acbl_board_results_filename}: shape:{club_df.shape}, size:{acbl_board_results_file.stat().st_size}")
-        
-        club_players = []
-        for pos in "NESW":
-            if f"Player_ID_{pos}" in club_df.columns and f"MasterPoints_{pos}" in club_df.columns:
-                club_players.append(
-                    club_df.select([
-                        pl.col(f"Player_ID_{pos}").alias("Player_ID"),
-                        pl.col(f"MasterPoints_{pos}").alias("MasterPoints"),
-                        pl.col("Date")
-                    ]).filter(pl.col("Player_ID").is_not_null())
-                )
-        
-        if club_players:
-            # Each seat gets the player's club total from the last club game
-            # strictly before the tournament session's date. Until 2026-12-02
-            # this took the player's latest club total, so a 2017 session
-            # carried a 2026 value (leaked into 5c and the Elo start ratings).
-            brs_df = add_club_masterpoints_as_of(brs_df, pl.concat(club_players, how="vertical"))
-            known = brs_df.select(pl.col("MasterPoints_N").is_not_null().mean()).item()
-            print(f"MasterPoints enrichment complete (as of the session date; North known on {known:.1%} of rows)")
-        else:
-            print("No club player data found for enrichment")
-    else:
-        print(f"Club data file not found: {acbl_board_results_file}")
-        print("Skipping MasterPoints enrichment")
+    club_players = read_club_masterpoints(acblPath.joinpath('club_results_parquet').as_posix())
+    print(f"Loaded the masterpoints of {club_players.height:,} club seats")
+    # Each seat gets the player's club total from the last club game
+    # strictly before the tournament session's date. Until 2026-12-02
+    # this took the player's latest club total, so a 2017 session
+    # carried a 2026 value (leaked into 5c and the Elo start ratings).
+    brs_df = add_club_masterpoints_as_of(brs_df, club_players)
+    known = brs_df.select(pl.col("MasterPoints_N").is_not_null().mean()).item()
+    print(f"MasterPoints enrichment complete (as of the session date; North known on {known:.1%} of rows)")
     
     # Save
     acbl_board_results_filename = f'acbl_tournament_board_results_cleaned.parquet'
@@ -837,7 +832,7 @@ if __name__ == "__main__":
         if club_or_tournament == "club":
             club_board_results_clean(one_winner)
         elif club_or_tournament == "tournament":
-            # Uses existing acbl_club_board_results_cleaned.parquet for MasterPoints enrichment.
+            # Takes the players' MasterPoints from club_results_parquet.
             tournament_board_results_clean()
         else:
             raise ValueError(f"Invalid club_or_tournament: {club_or_tournament}")

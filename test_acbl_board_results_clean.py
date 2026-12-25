@@ -8,6 +8,7 @@ import polars as pl
 from acbl_sql_to_board_results_clean import (
     attach_pair_summary_ids,
     club_players_by_seat,
+    drop_false_pass_outs,
     drop_out_of_range_pct,
     get_club_schemas,
     get_tournament_schemas,
@@ -144,6 +145,26 @@ class OneWinnerPagesTests(unittest.TestCase):
         two = pl.concat([pages, pages.filter(n_s).with_columns(pl.lit("450").alias("score"))])      # two different N-S scores
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(one_winner_sides(two).equals(two))
+
+
+class PassedOutBoardTests(unittest.TestCase):
+    def test_what_counts_as_a_passed_out_board(self) -> None:
+        cases = [   # contract, matchpoints N-S and E-W, percentages N-S and E-W, stays
+            ("PASS", 5.5, 5.5, 0.5, 0.5, True),
+            ("PASS", 0.0, 11.0, 0.0, 1.0, True),        # a zero for N-S
+            ("PASS", 11.0, 0.0, 1.0, 0.0, True),
+            ("PASS", 9.0, 5.0, 0.82, 0.71, True),       # two fields on a fouled board
+            ("PASS", 0.0, 0.0, 0.0, 0.0, False),        # not played
+            ("PASS", 6.6, 6.6, 0.6, 0.6, False),        # adjusted
+            ("PASS", 5.5, 6.6, 0.5, 0.6, False),
+            ("PASS", 6.6, 4.4, 0.6, 0.4, True),
+            ("4 S", 0.0, 0.0, 0.0, 0.0, True),
+            ("4 S", 6.6, 6.6, 0.6, 0.6, True),
+            ("", None, None, None, None, True),
+        ]
+        rows = pl.DataFrame([c[:5] for c in cases], orient="row", schema={
+            "contract": pl.String, "match_points_ns": pl.Float32, "match_points_ew": pl.Float32, "percentage_ns": pl.Float32, "percentage_ew": pl.Float32})
+        self.assertEqual(drop_false_pass_outs(rows.with_row_index("case"))["case"].to_list(), [n for n, c in enumerate(cases) if c[5]])
 
 
 class TournamentScoreTests(unittest.TestCase):

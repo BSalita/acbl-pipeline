@@ -715,6 +715,19 @@ def one_winner_sides(brs_df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def drop_false_pass_outs(brs_df: pl.DataFrame) -> pl.DataFrame:
+    """Joined tournament results without the ones that say PASS and are no passed-out boards.
+
+    ACBL writes PASS for a board that was not played, too: no points for either side. Until 2026-12-25 this
+    looked at N-S only and also dropped the pass-outs that were a zero for N-S (2,131). And ACBL's pages
+    have PASS for adjusted results: 40, 50 or 60% to each side that don't add up to 100.
+    """
+    not_played = pl.all_horizontal(pl.col('match_points_ns', 'match_points_ew', 'percentage_ns', 'percentage_ew') == 0)
+    percent = (pl.col('percentage_ns', 'percentage_ew') * 100).round().cast(pl.Int32, strict=False)
+    adjusted = pl.all_horizontal(percent.is_in([40, 50, 60])) & (pl.sum_horizontal(percent) != 100)
+    return brs_df.filter(~(pl.col('contract').eq('PASS') & (not_played | adjusted)))
+
+
 def tournament_scores(brs_df: pl.DataFrame) -> pl.DataFrame:
     """score_ns and score_ew of the joined tournament results as numbers. A passed-out board scores 0.
 
@@ -774,12 +787,8 @@ def tournament_board_results_clean():
         if col.endswith('_ew'):
             brs_df = brs_df.rename({col[:-3]: col.replace('_ew', '_ns')})
     
-    brs_df = brs_df.filter(
-        pl.col('contract').ne('PASS') | 
-        pl.col('match_points_ns').ne(0) | 
-        pl.col('percentage_ns').ne(0)
-    )
-    
+    brs_df = drop_false_pass_outs(brs_df)
+
     # Process columns
     print("Processing and cleaning columns...")
     for column in ("pair_acbl_ns", "pair_acbl_ew"):

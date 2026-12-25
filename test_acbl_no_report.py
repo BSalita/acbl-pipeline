@@ -18,6 +18,8 @@ from test_acbl_results_columns import SESSION
 
 CHAT = {"X-ACBL-History-Only": "1"}
 WHY = "There is no report for this game: "
+ONE_WINNER = (WHY + "in a one-winner (Howell) game, pairs sit both North-South and East-West, and a report covers only one direction. "
+              "ACBL's official result is 50.00%.")
 NO_HANDS = WHY + "ACBL does not have the hands, and a report needs them. ACBL's official result is 50.00%."
 
 
@@ -94,8 +96,25 @@ class NoReportTests(unittest.TestCase):
         self._lists(direction=True, hand_record="SHUFFLE")
         self.assertAnswer(NO_HANDS, "no_deals")
         self._lists(direction=False, hand_record="5")
-        self.assertAnswer(WHY + "in a one-winner (Howell) game, pairs sit both North-South and East-West, and a report covers only one direction. "
-                          "ACBL's official result is 50.00%.", "one_winner")
+        self.assertAnswer(ONE_WINNER, "one_winner")
+
+    def test_half_a_report_that_is_stored(self) -> None:
+        """Pair 1 is listed N-S. On board 2 it sits E-W, where its names are missing."""
+        rows = [{
+            "Board": board, "section_name": "A", "winner_type": winners, "Pair_Number_NS": ns, "Pair_Number_EW": ew,
+            "direction_NS": "NS" if ns == 1 else None, "direction_EW": "EW" if ew == 2 else None,
+            "percentage_NS": "50.00", "percentage_EW": "50.00", "Declarer_Direction": "N", "Declarer_ID": None,
+            **{f"Player_ID_{seat}": number if listed else None for seat, number, listed in (
+                ("N", "1000001", ns == 1), ("S", "1000002", ns == 1), ("E", "1000003", ew == 2), ("W", "1000005", ew == 2))},
+            **{f"Player_Name_{seat}": f"Player {seat}" for seat in "NESW"},
+        } for winners in (1, 2) for board, ns, ew in ((1, 1, 2), (2, 2, 1))]
+        file = self.folder / "777001-1000001.parquet"
+        pl.DataFrame(rows[:2]).write_parquet(file)
+        self.assertAnswer(ONE_WINNER, "one_winner")
+        self.assertTrue(file.is_file())
+        pl.DataFrame(rows[2:]).write_parquet(file)     # two winners, one round with the sides switched: the report stays
+        answer = self.client.get("/postmortems/777001/boards", params={"player_id": "1000001", "columns": "Board"}, headers=CHAT)
+        self.assertEqual(answer.json()["rows"], [{"Board": 1}])
 
     def test_a_past_game_that_the_lists_say_nothing_about(self) -> None:
         self._lists(direction=True, hand_record="5")

@@ -60,6 +60,7 @@ from mlBridge.mlBridgeAcblPostmortemLib import (  # noqa: E402
     build_tournament_postmortem,
     why_no_club_report,
     why_no_report_for_type,
+    why_no_stored_report,
 )
 
 from mlBridge.mlBridgeApiCommon import run_duckdb_sql  # noqa: E402
@@ -2119,6 +2120,10 @@ def _validated_postmortem_cache(
     ):
         cache_file.unlink(missing_ok=True)
         return None
+    # Half a report of a one-winner game, from before these games were left out. The file stays: it tells the reason at once.
+    why = why_no_stored_report(frame, pid) if _session_kind(session_id) == "club" else None
+    if why is not None:
+        raise _no_report_error(why)
     if has_legacy_float_ids or extra_columns:
         built_at = cache_file.stat().st_mtime
         temp_file = cache_file.with_suffix(

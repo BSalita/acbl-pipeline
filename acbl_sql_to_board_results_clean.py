@@ -515,6 +515,38 @@ def add_club_masterpoints_as_of(brs_df: pl.DataFrame, club_players: pl.DataFrame
     return out.sort("_mp_row").drop("_mp_row", "_mp_date")
 
 
+def one_row_per_result(joined: pl.DataFrame) -> pl.DataFrame:
+    """Joined tournament results without the ones that stand in several rows.
+
+    ACBL lists some results twice under two ids, and each copy fits both copies of the other side: rows
+    that are equal in all but the ids are one result. Some pairs stand twice with different players, and
+    the other side's one result fits both: it stays with the pair that it names, then with the one that
+    has the opposite score. Two different results under the same pair numbers both stay.
+    """
+    ids = ['board_result_id', 'board_result_id_ew']
+    told = ['_section', 'opponent_pair_number', 'opponent_pair_names']
+    rows = joined.height
+    joined = joined.unique(subset=[c for c in joined.columns if c not in ids + told], keep='first', maintain_order=True)
+    equal = rows - joined.height
+
+    several = joined.filter(pl.any_horizontal(pl.col(ids).is_duplicated()))
+    score, score_ew = (pl.col(c).cast(pl.Int32, strict=False) for c in ('score', 'score_ew'))
+    left = several.sort(
+        (pl.col('opponent_pair_names') == pl.col('pair_names_ew')).fill_null(False),
+        (score == -score_ew).fill_null(False),
+        ((pl.col('percentage') + pl.col('percentage_ew') - 1).abs() < 0.01).fill_null(False),
+        descending=True, maintain_order=True,
+    )
+    drop = several.select(ids)
+    while left.height:      # one twin for each result; what is still free on both sides goes into the next round
+        best = left.unique(subset=ids[0], keep='first', maintain_order=True).unique(subset=ids[1], keep='first', maintain_order=True)
+        drop = drop.join(best, on=ids, how='anti')
+        for column in ids:
+            left = left.join(best, on=column, how='anti', maintain_order='left')
+    print(f"Results in more than one row: {equal:,} equal rows and {drop.height:,} rows with another twin taken out")
+    return joined.join(drop, on=ids, how='anti', maintain_order='left')
+
+
 def join_tournament_sides(brs_df: pl.DataFrame) -> pl.DataFrame:
     """One row per result: the North-South line with its East-West twin (suffix '_ew').
 
@@ -547,7 +579,8 @@ def join_tournament_sides(brs_df: pl.DataFrame) -> pl.DataFrame:
     ).with_columns(pl.col('opponent_pair_number').alias('pair_number_ew'))
     print(f"Results joined by the names: {named.height:,}, by the pair numbers: {numbered.height:,}; "
           f"without a twin: N-S {ns.height - numbered['board_result_id'].n_unique():,}, E-W {ew.height - numbered['board_result_id_ew'].n_unique():,}")
-    return pl.concat([named, numbered.select(named.columns)]).drop('_section', 'opponent_pair_number', 'opponent_pair_names')
+    joined = one_row_per_result(pl.concat([named, numbered.select(named.columns)]))
+    return joined.drop('_section', 'opponent_pair_number', 'opponent_pair_names')
 
 
 def tournament_board_results_clean():

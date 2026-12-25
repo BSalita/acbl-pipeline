@@ -21,13 +21,13 @@ def tournament_lines(*results: dict) -> pl.DataFrame:
     """ACBL's two lines for every result, as step 2b reads them. Pairs are given as (number, first player, second player)."""
     lines = []
     for r in results:
-        section, board, ns, ew = r.get("section", "A"), r.get("board", 1), r["ns"], r["ew"]
+        section, board, ns, ew, mp = r.get("section", "A"), r.get("board", 1), r["ns"], r["ew"], r.get("mp", 5.0)
         for side, (own, other) in {"N-S": (ns, ew), "E-W": (ew, ns)}.items():
             names = "-".join(other[1:]).split("-")[:2]     # how ACBL gets the opponents' names
             lines.append({
                 "board_result_id": f"2601001-1A-1-{section}-{len(lines) + 1}", "session_id": "2601001-1A-1", "board_number": board, "orientation": side,
                 "contract": r.get("contract", "4 S"), "declarer": r.get("declarer", "N"), "score": r.get("score", "420") if side == "N-S" else "-" + r.get("score", "420"),
-                "match_points": r.get("mp", 5.0) if side == "N-S" else 11 - r.get("mp", 5.0), "percentage": 0.5, "pair_number": own[0],
+                "match_points": mp if side == "N-S" else 11 - mp, "percentage": (mp if side == "N-S" else 11 - mp) / 11, "pair_number": own[0],
                 "pair_acbl": f"[{1000000 + own[0]}, {2000000 + own[0]}]", "pair_names": f'["{own[1]}","{own[2]}"]',
                 "opponent_pair_number": r.get("told", {}).get(side, other[0]), "opponent_pair_names": f'["{names[0]}","{names[1]}"]',
             })
@@ -68,6 +68,32 @@ class TournamentJoinTests(unittest.TestCase):
             with self.subTest(change=str(change)), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(join_tournament_sides(lines).height, 1)
                 self.assertEqual(join_tournament_sides(lines.with_columns(change)).height, 0)
+
+    def test_a_result_that_acbl_lists_twice_counts_once(self) -> None:
+        one, other = {"ns": self.PLAIN, "ew": self.EAST}, {"ns": self.HYPHEN, "ew": self.EAST, "board": 2}
+        for results in ([one, one, other], [one, other, {**one, "section": "B"}], [other, one, other, one]):
+            out = self.join(*results)
+            self.assertEqual(sorted(out.select("board_number", "pair_number", "pair_number_ew").rows()), [(1, 3, 7), (2, 4, 7)])
+
+    def test_two_results_under_the_same_numbers_both_stay(self) -> None:
+        one = {"ns": self.PLAIN, "ew": self.EAST}
+        for other in ({"contract": "3 NT", "score": "400"}, {"score": "450"}, {"mp": 2.0}):
+            other = {**one, **other}
+            with self.subTest(other=other):
+                rows = self.join(one, other).select("contract", "score", "score_ew", "match_points", "match_points_ew").rows()
+                expected = [(r.get("contract", "4 S"), r.get("score", "420"), "-" + r.get("score", "420"), r.get("mp", 5.0), 11 - r.get("mp", 5.0)) for r in (one, other)]
+                self.assertEqual(sorted(rows), sorted(expected))
+        with contextlib.redirect_stdout(io.StringIO()):     # nothing says which lines belong together
+            out = join_tournament_sides(tournament_lines(one, one, one).with_columns(pl.lit(None, pl.Float32).alias("percentage"), pl.int_range(6).cast(pl.Float32).alias("match_points")))
+        self.assertEqual((out.height, out["board_result_id"].n_unique(), out["board_result_id_ew"].n_unique()), (3, 3, 3))
+
+    def test_a_pair_listed_twice_with_other_players(self) -> None:
+        """E-W pair 7 stands there twice, the second time with another partner; the N-S line names the second."""
+        lines = tournament_lines({"ns": self.PLAIN, "ew": self.EAST}, {"ns": self.PLAIN, "ew": (7, "Eve Fir", "Gil Hazel")})
+        for order in (lines, lines.reverse()):
+            with contextlib.redirect_stdout(io.StringIO()):
+                out = join_tournament_sides(order.filter(pl.col("board_result_id") != "2601001-1A-1-A-1"))
+            self.assertEqual(out.select("board_result_id", "pair_names_ew").rows(), [("2601001-1A-1-A-3", '["Eve Fir","Gil Hazel"]')])
 
     def test_two_sections_are_never_mixed(self) -> None:
         out = self.join({"ns": self.PLAIN, "ew": self.EAST}, {"ns": self.PLAIN, "ew": self.EAST, "section": "B", "score": "450"})

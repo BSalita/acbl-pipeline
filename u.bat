@@ -59,7 +59,8 @@ if not exist "%STAGE%\club-results-recent\" (
     mkdir "%STAGE%\club-results-recent"
     if errorlevel 1 exit /b 1
 )
-robocopy "%SRC%\club-results" "%STAGE%\club-results-recent" *.data.json /S /MAXAGE:30 /NDL /NFL /NJH /NJS /R:2 /W:2
+rem /XO: a page that the live server has read again since then stays.
+robocopy "%SRC%\club-results" "%STAGE%\club-results-recent" *.data.json /S /XO /MAXAGE:30 /NDL /NFL /NJH /NJS /R:2 /W:2
 if errorlevel 8 exit /b 1
 forfiles /P "%STAGE%\club-results-recent" /S /M *.data.json /D -45 /C "cmd /c del @path" 2>nul
 

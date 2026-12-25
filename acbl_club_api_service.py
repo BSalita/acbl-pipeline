@@ -214,6 +214,12 @@ FULL_TABLES: "contextvars.ContextVar[bool]" = contextvars.ContextVar("acbl_full_
 # request stops waiting after this long and answers from the caches; the fetch
 # keeps the browser (so a human can still clear the check) and ends on its own.
 SCRAPE_RESULT_WAIT_S = float(os.environ.get("ACBL_SCRAPE_RESULT_WAIT_S", "20"))
+# "ACBL does not have the hands" is true of the page as it was saved. For a game of the last 30 days the page
+# is read again when it is over three hours old, but not twice within an hour for the same game.
+ASK_AGAIN_GAME_DAYS = 30
+ASK_AGAIN_PAGE_AGE_S = 3 * 60 * 60
+ASK_AGAIN_PAUSE_S = 60 * 60
+_ASKED_AGAIN: Dict[str, float] = {}
 _SESSION_DF_CACHE: Dict[Tuple[str, float], Dict[str, pl.DataFrame]] = {}
 _SESSION_DF_LOCK = threading.Lock()
 _SESSION_DF_MAX = 8
@@ -499,21 +505,24 @@ def _club_of_session_from_parquet(session_id: str) -> Optional[str]:
 
 
 def find_session_cache(session_id: str) -> Optional[pathlib.Path]:
+    """The newest saved page of a game: ours and one of the last data run can both be there."""
     sid = str(session_id)
+
+    def newest(club: str) -> Optional[pathlib.Path]:
+        pages = [root / club / "details" / f"{sid}.data.json" for root in CACHE_ROOTS]
+        return max((page for page in pages if page.is_file()), key=lambda page: page.stat().st_mtime, default=None)
+
     # Direct path via the events parquet (session -> club), avoiding globs
     # over the 2,883-club archive.
     club = _club_of_session_from_parquet(sid)
-    if club:
-        for root in CACHE_ROOTS:
-            path = root / club / "details" / f"{sid}.data.json"
-            if path.is_file():
-                return path
+    if club and (page := newest(club)) is not None:
+        return page
     # Fallback glob per root, e.g. sessions newer than the last stage-1b run
     # that a live fetch already cached. Local root first (it is tiny).
     for root in CACHE_ROOTS:
         hits = list(root.glob(f"*/details/{sid}.data.json"))
         if hits:
-            return hits[0]
+            return newest(hits[0].parent.parent.name)
     return None
 
 
@@ -751,9 +760,26 @@ def _record_tournament_parquet_query(session_id: str, hit: bool) -> None:
     }
 
 
-def _save_json(path: pathlib.Path, payload: Any) -> None:
+def _save_text(path: pathlib.Path, text: str) -> None:
+    """Write a file: a reader sees the old one or the new one, never a part of it."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    part = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
+    try:
+        part.write_text(text, encoding="utf-8")
+        for attempt in range(20):
+            try:
+                part.replace(path)
+                return
+            except PermissionError:  # Windows: somebody is reading the old file
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def _save_json(path: pathlib.Path, payload: Any) -> None:
+    _save_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
 
 
 def _load_json(path: pathlib.Path) -> Any:
@@ -928,23 +954,10 @@ def _drop_old_handoffs() -> int:
 
 
 def _write_handoff(path: pathlib.Path, text: str) -> None:
-    """Keep a handed-over page: a reader sees the old file or the new one, never a part of it."""
+    """Keep a handed-over page, unless there are too many of them."""
     if _drop_old_handoffs() + len(text) > HANDOFF_MAX_TOTAL_BYTES:
         raise ClubApiError("Too many pages were sent lately. Try again in a few hours.", status_code=503)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
-    try:
-        part.write_text(text, encoding="utf-8")
-        for attempt in range(20):
-            try:
-                part.replace(path)
-                return
-            except PermissionError:  # Windows: somebody is reading the old file
-                if attempt == 19:
-                    raise
-                time.sleep(0.05)
-    finally:
-        part.unlink(missing_ok=True)
+    _save_text(path, text)
 
 
 def _own_listing(path: pathlib.Path) -> Any:
@@ -1878,6 +1891,29 @@ def player_games(
     )
 
 
+def _download_session(sid: str) -> Tuple[Dict[str, Any], pathlib.Path]:
+    """Fetch a game's page from ACBL and save it. The caller holds the browser."""
+    time.sleep(NAV_SLEEP_SECONDS)
+    data = get_club_results_details_data_playwright(
+        f"{ACBL_ORIGIN}/club-results/details/{sid}", headless=True, verbose=False)
+    if not data:
+        raise ClubApiError(
+            f"No details JSON for session {sid} (team events are not supported)",
+            status_code=404,
+            hint="Pair matchpoint games embed var data = {...} on the details page.",
+        )
+    club_id = str(data.get("club_id_number") or data.get("club_id") or "unknown")
+    path = _session_cache_path(club_id, sid)
+    _save_json(path, data)
+    try:
+        from acbl_recent_update import remember_session_json
+
+        remember_session_json(path)
+    except Exception as exc:
+        print(f"[recent] could not store session {sid}: {exc}", flush=True)
+    return data, path
+
+
 def _fetch_session_json(
     session_id: str,
     refresh: bool = False,
@@ -1911,12 +1947,10 @@ def _fetch_session_json(
             ),
         )
 
-    url = f"{ACBL_ORIGIN}/club-results/details/{sid}"
     try:
         with _scrape_slot():
-            time.sleep(NAV_SLEEP_SECONDS)
-            data = get_club_results_details_data_playwright(url, headless=True, verbose=False)
-    except (ScrapeBusyError, HistoryOnlyError):
+            data, path = _download_session(sid)
+    except ClubApiError:
         raise
     except Exception as exc:
         raise ClubApiError(
@@ -1924,21 +1958,6 @@ def _fetch_session_json(
             status_code=502,
             hint=CLOUDFLARE_HINT,
         ) from exc
-    if not data:
-        raise ClubApiError(
-            f"No details JSON for session {sid} (team events are not supported)",
-            status_code=404,
-            hint="Pair matchpoint games embed var data = {...} on the details page.",
-        )
-    club_id = str(data.get("club_id_number") or data.get("club_id") or "unknown")
-    path = _session_cache_path(club_id, sid)
-    _save_json(path, data)
-    try:
-        from acbl_recent_update import remember_session_json
-
-        remember_session_json(path)
-    except Exception as exc:
-        print(f"[recent] could not store session {sid}: {exc}", flush=True)
     return data, False, path
 
 
@@ -2609,22 +2628,66 @@ def _with_tournament_listing_meta(
     }
 
 
-def _no_report_error(why: NoReport) -> ClubApiError:
+def _no_report_error(why: NoReport, as_of: str = "") -> ClubApiError:
     """The sentence for the reader. The hint tells the callers that it is an answer and no failure."""
-    return ClubApiError(str(why), status_code=422, hint=f"{NO_REPORT_HINT}{why.reason}")
+    return ClubApiError(f"{why}{as_of}", status_code=422, hint=f"{NO_REPORT_HINT}{why.reason}")
 
 
-def _raise_if_no_report(session_id: str, player_id: str) -> None:
-    """Say why a club game has no report when its saved page or ACBL's lists show it. Fetches nothing."""
+def _ask_acbl_again(session_id: str) -> Optional[Tuple[Dict[str, pl.DataFrame], Dict[str, Any]]]:
+    """The tables of a game whose saved page is old, from ACBL's page of now. None when it does not come in time."""
+    if not _live_allowed() or time.time() - _ASKED_AGAIN.get(session_id, 0) < ASK_AGAIN_PAUSE_S:
+        return None
+
+    def fetch() -> Tuple[Dict[str, Any], pathlib.Path]:
+        page = find_session_cache(session_id)
+        if page is not None and time.time() - page.stat().st_mtime < ASK_AGAIN_PAGE_AGE_S:
+            return _load_json(page), page       # another visitor's request has just brought it
+        return _download_session(session_id)
+
     try:
-        tables, _meta = session_dataframes(session_id, allow_live=False)
+        data, path = _bounded_scrape(fetch)
+        return _page_dataframes(session_id, data, False, path)
+    except Exception as exc:
+        print(f"[club] session {session_id}: no newer page from ACBL ({exc})", flush=True)
+        return None
+    finally:
+        _ASKED_AGAIN[session_id] = time.time()
+
+
+def _raise_if_no_report(
+    session_id: str, player_id: str, may_ask: bool
+) -> Optional[Tuple[Dict[str, pl.DataFrame], Dict[str, Any]]]:
+    """Say why a club game has no report when its saved page or ACBL's lists show it.
+
+    What was missing when an old page of a recent game was saved can be there by now: with may_ask, ACBL's page is
+    read once more, and if a report can be made of it, its tables are returned. Otherwise the sentence says of which
+    day the saved page is.
+    """
+    try:
+        tables, meta = session_dataframes(session_id, allow_live=False)
     except ClubApiError as exc:
         if str(exc.hint).startswith(NO_REPORT_HINT):
             raise
         tables = _club_game_lists(session_id)
+        event = tables.get("event", pl.DataFrame())
+        meta = {"fetched_at": _parquet_updated_iso(), "start_date": event["start_date"][0] if "start_date" in event.columns else None}
     why = why_no_club_report(tables, player_id)
+    if why is None:
+        return None
+    saved, played_on = meta["fetched_at"], _parse_date_any(meta["start_date"])
+    if not (why.may_come and saved and played_on) or (date.today() - played_on).days > ASK_AGAIN_GAME_DAYS:
+        raise _no_report_error(why)
+    read = datetime.fromisoformat(saved)
+    if (datetime.now() - read).total_seconds() < ASK_AGAIN_PAGE_AGE_S:
+        raise _no_report_error(why)
+    new_page = _ask_acbl_again(session_id) if may_ask else None
+    if new_page is None:
+        what = "page was" if meta.get("cache_file") else "lists were"
+        raise _no_report_error(why, f" ACBL's {what} last read on {read:%B} {read.day}, {read.year}.")
+    why = why_no_club_report(new_page[0], player_id)
     if why is not None:
         raise _no_report_error(why)
+    return new_page
 
 
 def session_augmented_parquet(
@@ -2665,8 +2728,9 @@ def session_augmented_parquet(
                 "kind": _session_kind(sid),
                 "fetched_at": _file_mtime_iso(cache_file),
             }
+    new_page = None
     if _session_kind(sid) == "club" and not (refresh and allow_build):
-        _raise_if_no_report(sid, pid)
+        new_page = _raise_if_no_report(sid, pid, may_ask=allow_build)
     if not allow_build:
         raise ClubApiError(
             f"Session {sid} is absent from historical augmented parquet and API cache",
@@ -2694,7 +2758,7 @@ def session_augmented_parquet(
                 }
         try:
             if _session_kind(sid) == "club":
-                frames, raw_meta = session_dataframes(sid, refresh=refresh)
+                frames, raw_meta = new_page or session_dataframes(sid, refresh=refresh)
                 frame = build_club_postmortem(
                     frames,
                     pid,
@@ -3290,14 +3354,14 @@ def _collect_parquet_rows(
 
 
 def _club_game_lists(session_id: str) -> Dict[str, pl.DataFrame]:
-    """A club game's event, sections, pairs and players from ACBL's lists, as far as why_no_club_report asks for them.
+    """A club game's event, sections, pairs and players from ACBL's lists, as far as _raise_if_no_report asks for them.
 
     The live server has these lists for every past game, the board results only in the published file.
     """
     tables: Dict[str, pl.DataFrame] = {}
     ids: List[Any] = [session_id]
     for name, table, column, *others in (
-        ("event", "events", "id", "type", "winner_type"),
+        ("event", "events", "id", "type", "winner_type", "start_date"),
         ("sessions", "sessions", "event_id", "id", "hand_record_id"),
         ("sections", "sections", "session_id", "id", "name"),
         ("pair_summaries", "pair_summaries", "section_id", "id", "pair_number", "direction", "percentage"),
@@ -3663,8 +3727,14 @@ def session_dataframes(
         if augmented is not None:
             return augmented
 
-    data, cached, path = _fetch_session_json(
-        session_id, refresh=refresh, allow_live=allow_live)
+    return _page_dataframes(session_id, *_fetch_session_json(
+        session_id, refresh=refresh, allow_live=allow_live), refresh)
+
+
+def _page_dataframes(
+    session_id: str, data: Dict[str, Any], cached: bool, path: pathlib.Path, refresh: bool = False
+) -> Tuple[Dict[str, pl.DataFrame], Dict[str, Any]]:
+    """The tables of a game's page, which is saved at path."""
     mtime = path.stat().st_mtime if path.exists() else 0.0
     key = (str(path), mtime)
     with _SESSION_DF_LOCK:

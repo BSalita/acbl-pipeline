@@ -38,7 +38,10 @@ for %%F in (events players pair_summaries sections sessions) do (
         exit /b 1
     )
 )
-for %%F in (acbl_club_board_results_augmented acbl_tournament_board_results_augmented acbl_club_superseded_games) do (
+set "TABLES=acbl_club_board_results_augmented acbl_tournament_board_results_augmented"
+rem Written by step 2b since 2026-12-25. Without it both versions stay in the lists.
+if exist "%SRC%\acbl_club_superseded_games.parquet" set "TABLES=%TABLES% acbl_club_superseded_games"
+for %%F in (%TABLES%) do (
     xcopy "%SRC%\%%F.parquet" "%STAGE%\club_results_parquet\" /D /Y
     if errorlevel 1 (
         echo *** FAILED: copy of %%F.parquet

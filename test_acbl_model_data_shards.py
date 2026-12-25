@@ -62,5 +62,14 @@ class ShardSourceIdTests(unittest.TestCase):
         self.assertEqual(m._read_recorded_source_rows(self.dir), {self.shard.name: 10})
 
 
+class TrainingRowsTests(unittest.TestCase):
+    def test_passed_out_boards_stay_out_of_the_tournament_training_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "results.parquet"
+            pl.DataFrame({"Board": [1, 2, 3, 4], "Contract": ["3NTN", "PASS", None, "4SXE"]}, schema_overrides={"Contract": pl.Categorical}).write_parquet(file)
+            boards = {side: m._scan_training_results(file, side).collect()["Board"].to_list() for side in ("club", "tournament")}
+        self.assertEqual(boards, {"club": [1, 2, 3, 4], "tournament": [1, 3, 4]})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -153,6 +153,19 @@ def _build_join_plan(brs_lf, *, hrs_df, brs_read_cols, join_keys):
 HRS_JOIN_KEYS = ['HandRecordBoard', 'Dealer', 'Vul', 'hand_record_id', 'Board']
 
 
+def _scan_training_results(file, club_or_tournament):
+    """Board results for the model data; the tournaments' passed-out boards stay out.
+
+    Until 2026-12-25 step 3b dropped nearly all of them, so the tournament networks never saw them. They
+    have no declarer, and training counts an empty one as the first class (East). The club networks were
+    always trained with theirs (0.6% of the rows), so clubs keep them.
+    """
+    brs_lf = pl.scan_parquet(file)
+    if club_or_tournament == 'club':
+        return brs_lf
+    return brs_lf.filter(pl.col('Contract').ne_missing('PASS'))
+
+
 def _drop_repeated_results(df, label):
     """Keep one row per club board_result_id.
 
@@ -1183,7 +1196,7 @@ def create_model_data(
     # Step C: pre-flight on the full (unfiltered) plan to validate the schema
     # once. Cheap -- collect_schema() never materializes data.
     full_plan = _build_join_plan(
-        pl.scan_parquet(acbl_board_results_augmented_file),
+        _scan_training_results(acbl_board_results_augmented_file, club_or_tournament),
         hrs_df=hrs_df,
         brs_read_cols=brs_read_cols,
         join_keys=join_keys,
@@ -1315,7 +1328,7 @@ def create_model_data(
             d_start_lit = pl.lit(w_start.isoformat()).str.to_date()
             d_end_lit = pl.lit(w_end.isoformat()).str.to_date()
             shard_plan = _build_join_plan(
-                pl.scan_parquet(acbl_board_results_augmented_file).filter(
+                _scan_training_results(acbl_board_results_augmented_file, club_or_tournament).filter(
                     (pl.col('Date') >= d_start_lit) & (pl.col('Date') < d_end_lit),
                 ),
                 hrs_df=hrs_df,

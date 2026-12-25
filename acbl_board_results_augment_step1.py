@@ -85,7 +85,7 @@ def complete_results(brs_df: pl.DataFrame) -> pl.DataFrame:
     A passed-out board has no declarer and counts all the same. ACBL's tournament files leave the field
     empty there, and until 2026-12-25 this step dropped those boards (163,246 of 163,555); its club files
     mostly name one. Steps 3c and 4 need no declarer on a passed-out board.
-    A new training of the tournament networks must leave these boards out (Contract 'PASS'): mlBridge
+    Step 5a keeps these boards out of the training of the tournament networks (Contract 'PASS'): mlBridge
     gives the networks a missing declarer as East.
     """
     complete = pl.all_horizontal(pl.col('hand_record_id', 'Contract', 'MP_NS', 'MP_EW').is_not_null())

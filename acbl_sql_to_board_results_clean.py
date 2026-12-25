@@ -715,6 +715,19 @@ def one_winner_sides(brs_df: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def drop_one_winner_sections(brs_df: pl.DataFrame) -> pl.DataFrame:
+    """ACBL's result lines without one-winner (Howell) sections: those with a star behind E-W scores ("-420*").
+
+    Lines from the web pages need one_winner_sides() first. By the star ACBL ranks all pairs of the section
+    in one list, also where few of them change sides.
+    """
+    section = pl.col('board_result_id').str.split('-').list.slice(0, 4).list.join('-')
+    starred = brs_df.filter(pl.col('score').str.ends_with('*')).select(section.unique()).to_series()
+    kept = brs_df.filter(~section.is_in(starred.implode()))
+    print(f"One-winner sections left out: {len(starred):,} sections, {brs_df.height - kept.height:,} lines")
+    return kept
+
+
 def drop_false_pass_outs(brs_df: pl.DataFrame) -> pl.DataFrame:
     """Joined tournament results without the ones that say PASS and are no passed-out boards.
 
@@ -751,8 +764,12 @@ def tournament_scores(brs_df: pl.DataFrame) -> pl.DataFrame:
     return brs_df.with_columns(pl.when(~left_empty).then(pl.col('score_ew')).alias('score_ew')).drop('_starred')
 
 
-def tournament_board_results_clean():
-    """Process tournament board results."""
+def tournament_board_results_clean(one_winner: bool = True):
+    """Process tournament board results.
+
+    one_winner=False leaves out one-winner (Howell) sections, as club_board_results_clean does. They have
+    always been in, and a report shows a player who changed sides only the boards of one direction.
+    """
     print("Processing tournament board results...")
     
     sql_selects_d, schema_d = get_tournament_schemas()
@@ -781,7 +798,10 @@ def tournament_board_results_clean():
         (pl.col('percentage') / 100).cast(pl.Float32).alias('percentage'),
     )
 
-    brs_df = join_tournament_sides(one_winner_sides(brs_df))
+    brs_df = one_winner_sides(brs_df)
+    if not one_winner:
+        brs_df = drop_one_winner_sections(brs_df)
+    brs_df = join_tournament_sides(brs_df)
 
     for col in brs_df.columns:
         if col.endswith('_ew'):
@@ -912,15 +932,18 @@ def _parse_club_tournament_args():
     parser.add_argument("--one-winner", action="store_true",
                         help="Club: also keep one-winner (Howell) games, marked in a one_winner column. Off by "
                              "default: reports, pair Elo and rankings per direction do not handle them yet")
+    parser.add_argument("--drop-one-winner-tournaments", action="store_true",
+                        help="Tournament: leave out one-winner (Howell) sections. Off by default. Once it is used, "
+                             "every later run needs it, too: a run without it brings them back")
     args = parser.parse_args()
     if not args.club and not args.tournament:
-        return ["club", "tournament"], args.one_winner
+        return ["club", "tournament"], args
     modes = []
     if args.club:
         modes.append("club")
     if args.tournament:
         modes.append("tournament")
-    return modes, args.one_winner
+    return modes, args
 
 
 if __name__ == "__main__":
@@ -928,14 +951,14 @@ if __name__ == "__main__":
     from mlBridge import print_started, print_ended
     program_start_time = print_started()
 
-    modes, one_winner = _parse_club_tournament_args()
+    modes, args = _parse_club_tournament_args()
     for club_or_tournament in modes:
         t = time.time()
         if club_or_tournament == "club":
-            club_board_results_clean(one_winner)
+            club_board_results_clean(args.one_winner)
         elif club_or_tournament == "tournament":
             # Takes the players' MasterPoints from club_results_parquet.
-            tournament_board_results_clean()
+            tournament_board_results_clean(one_winner=not args.drop_one_winner_tournaments)
         else:
             raise ValueError(f"Invalid club_or_tournament: {club_or_tournament}")
         print(f"{club_or_tournament} board results clean elapsed time in seconds: {time.time()-t}")

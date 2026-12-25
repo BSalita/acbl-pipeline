@@ -9,6 +9,7 @@ from acbl_sql_to_board_results_clean import (
     attach_pair_summary_ids,
     club_players_by_seat,
     drop_false_pass_outs,
+    drop_one_winner_sections,
     drop_out_of_range_pct,
     get_club_schemas,
     get_tournament_schemas,
@@ -145,6 +146,16 @@ class OneWinnerPagesTests(unittest.TestCase):
         two = pl.concat([pages, pages.filter(n_s).with_columns(pl.lit("450").alias("score"))])      # two different N-S scores
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(one_winner_sides(two).equals(two))
+
+
+    def test_one_winner_sections_can_be_left_out(self) -> None:
+        """The switch: the whole section goes, whichever way it came; a section of the same session with two winners stays."""
+        ordinary = tournament_lines({"ns": self.A, "ew": self.B, "section": "B"}, {"ns": self.C, "ew": self.B, "section": "B", "score": "-50"})
+        for lines in self.as_the_pages_have_it(*self.RESULTS):
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                self.assertTrue(drop_one_winner_sections(one_winner_sides(pl.concat([lines, ordinary]))).equals(ordinary))
+                self.assertTrue(drop_one_winner_sections(ordinary).equals(ordinary))
+            self.assertIn("1 sections, 6 lines", said.getvalue())
 
 
 class PassedOutBoardTests(unittest.TestCase):

@@ -79,6 +79,23 @@ def normalize_contracts(brs_df: pl.DataFrame) -> pl.DataFrame:
     return brs_df.with_columns(pl.col("BidLvl").fill_null(0).cast(pl.UInt8))
 
 
+def complete_results(brs_df: pl.DataFrame) -> pl.DataFrame:
+    """The results that have a deal, a contract, a declarer and matchpoints.
+
+    A passed-out board has no declarer and counts all the same. ACBL's tournament files leave the field
+    empty there, and until 2026-12-25 this step dropped those boards (163,246 of 163,555); its club files
+    mostly name one. Steps 3c and 4 need no declarer on a passed-out board.
+    A new training of the tournament networks must leave these boards out (Contract 'PASS'): mlBridge
+    gives the networks a missing declarer as East.
+    """
+    complete = pl.all_horizontal(pl.col('hand_record_id', 'Contract', 'MP_NS', 'MP_EW').is_not_null())
+    declarer = pl.col('Declarer_Direction').is_not_null() | pl.col('Contract').eq('PASS')
+    kept = brs_df.filter(complete & declarer)
+    print(f"Dropped {brs_df.height - kept.height:,} results without a deal, contract, declarer or matchpoints; "
+          f"kept {kept['Declarer_Direction'].null_count():,} passed-out boards without a declarer")
+    return kept
+
+
 def typed_club_results(brs_df: pl.DataFrame) -> pl.DataFrame:
     """Replace ACBL's raw 'result' ('=', '+1', '-2') and 'tricks_taken' strings with Result/Tricks.
 
@@ -143,11 +160,8 @@ def augment_board_results_step1(club_or_tournament):
     brs_df = pl.read_parquet(acbl_board_results_file)
     print(f"Loaded {acbl_board_results_filename}: shape:{brs_df.shape} size:{acbl_board_results_file.stat().st_size}")
     
-    # Drop rows with nulls in required columns
-    print("Dropping rows with nulls in required columns...")
-    columns_which_must_not_have_nulls = ['hand_record_id', 'Declarer_Direction', 'Contract', 'MP_NS', 'MP_EW']
-    brs_df = brs_df.filter(pl.all_horizontal([~pl.col(col).is_null() for col in columns_which_must_not_have_nulls]))
-    
+    brs_df = complete_results(brs_df)
+
     # Clean opening lead (for club data)
     if club_or_tournament == 'club' and 'opening_lead' in brs_df.columns:
         print("Cleaning opening lead...")
@@ -194,7 +208,7 @@ def augment_board_results_step1(club_or_tournament):
     assert (brs_df['Contract'].eq('PASS') | brs_df['BidLvl'].is_between(0, 7)).all()
     assert (brs_df['Contract'].eq('PASS') | brs_df['BidSuit'].is_in(list('CDHSN'))).all()
     assert (brs_df['Contract'].eq('PASS') | brs_df['Dbl'].is_in(['', 'X', 'XX'])).all()
-    assert brs_df['Declarer_Direction'].is_in(list('NSEW')).all()
+    assert (brs_df['Contract'].eq('PASS') | brs_df['Declarer_Direction'].is_in(list('NSEW')).fill_null(False)).all()
     assert brs_df['Board'].ge(1).all()
     
     # drop rows where either ns or ew have negative match points. must be director's adjustment?

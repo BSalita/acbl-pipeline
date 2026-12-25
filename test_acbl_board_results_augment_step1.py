@@ -2,7 +2,20 @@ import unittest
 
 import polars as pl
 
-from acbl_board_results_augment_step1 import normalize_contracts, small_numbers, tricks_as_total, typed_club_results
+from acbl_board_results_augment_step1 import complete_results, normalize_contracts, small_numbers, tricks_as_total, typed_club_results
+
+
+class CompleteResultsTests(unittest.TestCase):
+    def test_only_a_passed_out_board_needs_no_declarer(self) -> None:
+        good = {"hand_record_id": "7", "Declarer_Direction": "N", "Contract": "4 S", "MP_NS": 5.0, "MP_EW": 6.0}
+        kept = [good, {**good, "Contract": "PASS", "Declarer_Direction": None}, {**good, "Contract": "PASS"}]
+        dropped = [{**good, column: None} for column in good] + [{**good, "Contract": "", "Declarer_Direction": None}, {**good, "Contract": "PASS", "Declarer_Direction": None, "MP_EW": None}]
+        out = complete_results(pl.DataFrame(kept + dropped, schema={"hand_record_id": pl.String, "Declarer_Direction": pl.String, "Contract": pl.String, "MP_NS": pl.Float32, "MP_EW": pl.Float32}))
+        self.assertEqual(out.rows(named=True), kept)
+
+    def test_a_passed_out_board_without_a_declarer_stays_a_pass(self) -> None:
+        out = normalize_contracts(pl.DataFrame({"Contract": ["PASS", "1 C"], "Declarer_Direction": [None, "W"]}))
+        self.assertEqual(out.select("Contract", "Declarer_Direction", "BidLvl", "BidSuit").rows(), [("PASS", None, 0, None), ("1CW", "W", 1, "C")])
 
 
 class NormalizeContractsTests(unittest.TestCase):

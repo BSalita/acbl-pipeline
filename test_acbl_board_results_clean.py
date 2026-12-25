@@ -14,6 +14,7 @@ from acbl_sql_to_board_results_clean import (
     join_tournament_sides,
     pair_id_list,
     pair_summary_seats,
+    superseded_club_games,
 )
 
 
@@ -99,6 +100,57 @@ class TournamentJoinTests(unittest.TestCase):
         out = self.join({"ns": self.PLAIN, "ew": self.EAST}, {"ns": self.PLAIN, "ew": self.EAST, "section": "B", "score": "450"})
         self.assertEqual(sorted(out.select("board_result_id", "score", "board_result_id_ew", "score_ew").rows()), [
             ("2601001-1A-1-A-1", "420", "2601001-1A-1-A-2", "-420"), ("2601001-1A-1-B-3", "450", "2601001-1A-1-B-4", "-450")])
+
+
+def club_tables(*games: dict) -> dict:
+    """The tables that superseded_club_games reads. A game has sections (name -> tables), and a table's result is (contract, score)."""
+    sessions, events, sections, boards, results = [], [], [], [], []
+    for number, game in enumerate(games, 1):
+        sessions.append({"session_id": number, "event_id": 100 + number, "hand_record_id": game.get("deals", "4711"), "game_date": game.get("day", "2026-01-05") + " 00:00:00"})
+        events.append({"event_id": 100 + number, "club_id_number": game.get("club", 270001)})
+        for name, tables in game["sections"].items():
+            sections.append({"section_id": len(sections) + 1, "session_id": number, "section_name": name})
+            for (board, ns, ew), (contract, score) in tables.items():
+                boards.append({"board_id": len(boards) + 1, "section_id": len(sections), "board_number": board})
+                results.append({"board_id": len(boards), "ns_pair": ns, "ew_pair": ew, "contract": contract, "ns_score": score})
+    return {name: pl.DataFrame(rows) for name, rows in (("sessions", sessions), ("events", events), ("sections", sections), ("boards", boards), ("board_results", results))}
+
+
+def section(seed: int, changed: int = 0, boards: range = range(1, 9)) -> dict:
+    """Five pairs a side play eight boards; `changed` results differ from those of the same seed."""
+    tables = [(board, ns, ew) for board in boards for ns in range(1, 6) for ew in [(board + ns) % 5 + 1]]
+    return {table: (f"{(i * 7 + seed * 5) % 7 + 1} {'CDHSN'[(i + seed) % 5]}", str(100 * seed + (50 if i < changed else 10) * i)) for i, table in enumerate(tables, 1)}
+
+
+class CorrectedClubGameTests(unittest.TestCase):
+    ONE, SECOND, THIRD = section(1), section(2), section(3)
+
+    def outdated(self, *games: dict) -> list:
+        return superseded_club_games(club_tables(*games)).to_list()
+
+    def test_the_older_versions_of_a_corrected_game_go(self) -> None:
+        self.assertEqual(self.outdated({"sections": {"A": self.ONE}}, {"sections": {"A": section(1, changed=8)}}), [1])
+        self.assertEqual(self.outdated({"sections": {"A": self.ONE}}, {"sections": {"A": self.SECOND}}, {"sections": {"A": self.ONE}}, {"sections": {"A": self.ONE}}), [1, 3])
+
+    def test_a_second_game_of_the_day_with_the_same_pairs_stays(self) -> None:
+        self.assertEqual(self.outdated({"sections": {"A": self.ONE}}, {"sections": {"A": self.SECOND}}), [])
+
+    def test_a_few_equal_tables_are_no_version(self) -> None:
+        other = {**{(board + 20, ns, ew): result for (board, ns, ew), result in self.SECOND.items()}, **dict(list(self.ONE.items())[:2])}
+        self.assertEqual(self.outdated({"sections": {"A": self.ONE}}, {"sections": {"A": other}}), [])
+
+    def test_another_club_or_day_is_another_game(self) -> None:
+        self.assertEqual(self.outdated({"sections": {"A": self.ONE}}, {"sections": {"A": self.ONE}, "club": 270002}, {"sections": {"A": self.ONE}, "day": "2026-01-06"}), [])
+
+    def test_a_game_sent_again_in_parts(self) -> None:
+        whole = {"sections": {"A": self.ONE, "B": self.SECOND, "C": self.THIRD}}
+        self.assertEqual(self.outdated(whole, {"sections": {"A": self.ONE}}, {"sections": {"B": self.SECOND, "C": self.THIRD}}), [1])
+        self.assertEqual(self.outdated(whole, {"sections": {"A": self.ONE}}), [])      # B and C stand nowhere else
+
+    def test_a_version_without_deals_replaces_none_with_deals(self) -> None:
+        for older, newer, expected in (("4711", "SHUFFLE", []), ("4711", None, []), (None, "4711", [1]), ("SHUFFLE", "SHUFFLE", [1])):
+            with self.subTest(older=older, newer=newer):
+                self.assertEqual(self.outdated({"sections": {"A": self.ONE}, "deals": older}, {"sections": {"A": self.ONE}, "deals": newer}), expected)
 
 
 class PairIdListTests(unittest.TestCase):

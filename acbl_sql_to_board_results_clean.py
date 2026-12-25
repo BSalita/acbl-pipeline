@@ -128,6 +128,43 @@ def club_players_by_seat(players: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFr
     )
 
 
+def superseded_club_games(tables: dict[str, pl.DataFrame]) -> pl.Series:
+    """Session ids of the club games that the club sent to ACBL again later, corrected.
+
+    ACBL gives a corrected game a new number and lists the old one no more, but the old one stays in our
+    data, and until 2026-12-25 both counted. Two games of one club and day are versions of the same game
+    when the tables they have in common (section, board and both pair numbers) are at least half of the
+    smaller one, and at least 80% of these have the same contract and score. The same pairs prove
+    nothing: a second session of the day often has the same field. One or two equal tables don't either.
+    A game goes when its later versions hold at least 80% of its tables. A version without deals replaces
+    none that has them, because step 3b drops games without deals.
+    """
+    day = pl.col('game_date').str.slice(0, 10).alias('day')
+    games = (
+        tables['sessions'].join(tables['events'], on='event_id')
+        .select('session_id', 'club_id_number', day, pl.col('hand_record_id').str.contains(r'^\d+$').fill_null(False).alias('deals'))
+        .drop_nulls().filter(pl.len().over('club_id_number', 'day') > 1)
+    )
+    boards = tables['boards'].join(tables['sections'].join(games, on='session_id'), on='section_id')
+    results = tables['board_results'].join(boards, on='board_id').select(
+        'session_id',
+        pl.struct('club_id_number', 'day', 'section_name', 'board_number', 'ns_pair', 'ew_pair').hash(1).alias('table'),
+        pl.struct(pl.col('contract').str.replace_all(' ', ''), 'ns_score').hash(1).alias('result'),
+    )
+    del boards
+    games = games.join(results.group_by('session_id').agg(pl.col('table').n_unique().alias('tables')), on='session_id')
+    common = results.join(results, on='table', suffix='_later').filter(pl.col('session_id') < pl.col('session_id_later'))
+    versions = (
+        common.group_by('session_id', 'session_id_later')
+        .agg(pl.col('table').n_unique().alias('common'), (pl.col('result') == pl.col('result_later')).mean().alias('same'))
+        .join(games, on='session_id')
+        .join(games, left_on='session_id_later', right_on='session_id', suffix='_later')
+        .filter((pl.col('same') >= 0.8) & (pl.col('common') * 2 >= pl.min_horizontal('tables', 'tables_later')) & (pl.col('deals_later') | ~pl.col('deals')))
+    )
+    held = common.join(versions, on=['session_id', 'session_id_later'], how='semi').group_by('session_id').agg(pl.col('table').n_unique().alias('held'))
+    return held.join(games, on='session_id').filter(pl.col('held') >= 0.8 * pl.col('tables'))['session_id'].sort()
+
+
 def pair_summary_seats(pair_summaries: pl.DataFrame, players: pl.DataFrame, one_winner: bool = False) -> tuple[pl.DataFrame, pl.DataFrame]:
     """(N-S lookup, E-W lookup): section_id, pair_number -> pair_summary_id.
 
@@ -353,6 +390,10 @@ def club_board_results_clean(one_winner: bool = False):
         dfs_adbc[table] = read_parquet_query(parquet_dir, sql_selects_d[table], schema)
     print(f"Tables read: {list(dfs_adbc.keys())}")
     
+    print("Looking for corrected games...")
+    superseded = superseded_club_games(dfs_adbc)
+    superseded_sections = dfs_adbc['sections'].filter(pl.col('session_id').is_in(superseded.implode()))['section_id']
+
     # takes 1m30s/1m
     board_results = dfs_adbc['board_results']
     boards = dfs_adbc['boards']
@@ -360,7 +401,9 @@ def club_board_results_clean(one_winner: bool = False):
     del board_results, boards
     
     print("Cleaning declarer and scores...")
-    brs_df = brs_df.filter(pl.col('declarer').is_null() | pl.col('declarer').is_in(['N','E','S','W']))
+    outdated = pl.col('section_id').is_in(superseded_sections.implode()).fill_null(False)
+    print(f"Outdated versions of corrected games left out: {len(superseded):,} games, {brs_df.select(outdated.sum()).item():,} results")
+    brs_df = brs_df.filter((pl.col('declarer').is_null() | pl.col('declarer').is_in(['N','E','S','W'])) & ~outdated)
     brs_df = brs_df.with_columns(
         pl.when(pl.col('ns_score') == 'PASS').then(pl.lit('0')).otherwise(pl.col('ns_score')).cast(pl.Int16, strict=False).alias('ns_score'),
         pl.when(pl.col('ew_score') == 'PASS').then(pl.lit('0')).otherwise(pl.col('ew_score')).cast(pl.Int16, strict=False).alias('ew_score')

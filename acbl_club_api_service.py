@@ -2886,16 +2886,14 @@ def _personalize_postmortem(
             pl.col("My_Pair").alias("Boards_I_Played"),
             pl.col("My_Pair").alias("Boards_We_Played"),
             pl.col("My_Pair").alias("Our_Boards"),
+            # By the seat: a player without an ACBL number has no Declarer_ID when he declares.
             (
                 pl.col("My_Pair")
-                & (pl.col("Declarer_ID").cast(pl.String) == pid)
+                & (pl.col("Declarer_Direction") == seat)
             ).alias("Boards_I_Declared"),
             (
                 pl.col("My_Pair")
-                & (
-                    pl.col("Declarer_ID").cast(pl.String)
-                    == str(partner_id)
-                )
+                & (pl.col("Declarer_Direction") == partner_direction)
             ).alias("Boards_Partner_Declared"),
             (
                 pl.col("My_Pair")

@@ -176,6 +176,22 @@ def _built() -> pl.DataFrame:
 KEPT = ["Board", "Contract", "DD_N_S", "section_name", "iVul", "mp_total_n", "opponent_pair_name_n"]
 
 
+class WhoDeclaredTests(unittest.TestCase):
+    def test_boards_of_a_partner_without_a_number_count(self) -> None:
+        declarers = ["N", "S", "S", "E", "W", None]
+        for north, south, mine, partners in (("1000001", None, [1], [2, 3]), (None, "1000001", [2, 3], [1]), ("1000001", "1000002", [1], [2, 3])):
+            numbers = {"N": north, "S": south, "E": "1000003", "W": None}
+            frame = pl.DataFrame({
+                "section_name": ["A"] * 6, "Board": [1, 2, 3, 4, 5, 6], "Pair_Number_NS": [1] * 6, "Pair_Number_EW": [1] * 6,
+                "Declarer_Direction": declarers, "Declarer_ID": [numbers.get(seat) for seat in declarers],
+                **{f"Player_ID_{seat}": [number] * 6 for seat, number in numbers.items()},
+                **{f"Player_Name_{seat}": [f"Player {seat}"] * 6 for seat in numbers},
+            }, schema_overrides={f"Player_ID_{seat}": pl.String for seat in numbers})
+            out, _meta = svc._personalize_postmortem(frame, "1000001")
+            declared = {flag: out.filter(pl.col(flag))["Board"].to_list() for flag in ("Boards_I_Declared", "Boards_Partner_Declared", "Boards_We_Declared", "Boards_Opponent_Declared")}
+            self.assertEqual(declared, {"Boards_I_Declared": mine, "Boards_Partner_Declared": partners, "Boards_We_Declared": [1, 2, 3], "Boards_Opponent_Declared": [4, 5]})
+
+
 class BuiltPostmortemTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()

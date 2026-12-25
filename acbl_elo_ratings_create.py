@@ -242,6 +242,29 @@ def _read_pooled_player_seeds(paths: list[pathlib.Path]) -> dict:
     return out
 
 
+def session_strata_buckets(df: pl.DataFrame, club_or_tournament: str) -> pl.DataFrame:
+    """One row per session: session_id and strata_bucket."""
+    if club_or_tournament == "club":
+        sessions = df.select("session_id", "mp_limit").unique(subset=["session_id"], keep="first")
+        buckets = [club_strata_bucket(limit) for limit in sessions["mp_limit"].to_list()]
+        return sessions.select("session_id", pl.Series("strata_bucket", buckets, dtype=pl.String))
+    # ACBL's public result pages give no limit. There the event's name tells it, checked by the masterpoints of the field.
+    no_limit = pl.col("mp_limit").fill_null("").str.strip_chars() == ""
+    field = pl.concat([
+        df.filter(no_limit).select("session_id", pl.col(f"MasterPoints_{s}").cast(pl.Float64).fill_nan(None).alias("field_mp"))
+        for s in "NESW"
+    ]).group_by("session_id").agg(pl.col("field_mp").quantile(0.9))
+    sessions = (
+        df.select("session_id", "mp_limit", "event_name").unique(subset=["session_id"], keep="first")
+        .join(field, on="session_id", how="left")
+    )
+    buckets = [tournament_strata_bucket(*row) for row in sessions.select("mp_limit", "event_name", "field_mp").iter_rows()]
+    sessions = sessions.with_columns(pl.Series("strata_bucket", buckets, dtype=pl.String))
+    named = sessions.filter(no_limit)
+    print(f"{named.height:,} sessions without a limit from ACBL; {(named['strata_bucket'] != 'open').sum():,} of them limited by the event's name")
+    return sessions.select("session_id", "strata_bucket")
+
+
 def load_side(club_or_tournament):
     """Board results of one side, prepared for Elo (strata, sorted, MP_Top sanitized)."""
     print(f"Loading {club_or_tournament} board results...")
@@ -289,18 +312,7 @@ def load_side(club_or_tournament):
 
     # Normalize event MP limits to strata_bucket once per session, then broadcast.
     print("Computing strata_bucket from mp_limit...")
-    bucket_fn = club_strata_bucket if club_or_tournament == "club" else tournament_strata_bucket
-    session_limits = (
-        df.select(["session_id", "mp_limit"])
-        .unique(subset=["session_id"], keep="first")
-    )
-    session_buckets = session_limits.with_columns(
-        pl.Series(
-            "strata_bucket",
-            [bucket_fn(v) for v in session_limits.get_column("mp_limit").to_list()],
-        )
-    )
-    df = df.join(session_buckets.select(["session_id", "strata_bucket"]), on="session_id", how="left")
+    df = df.join(session_strata_buckets(df, club_or_tournament), on="session_id", how="left")
     print(
         "strata_bucket counts:\n",
         df.select(["session_id", "strata_bucket"])

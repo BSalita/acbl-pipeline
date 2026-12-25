@@ -3266,7 +3266,10 @@ def _restore_parquet_types(table: str, frame: pl.DataFrame) -> pl.DataFrame:
     expressions = []
     for col in _PARQUET_INT_COLUMNS.get(table, set()):
         if col in frame.columns:
-            expressions.append(pl.col(col).cast(pl.Int64, strict=False))
+            value = pl.col(col)
+            if col in ("pair_number", "ns_pair", "ew_pair"):    # some clubs write "10-EW": only the number counts
+                value = value.cast(pl.Utf8).str.extract(r"^(\d+)", 1)
+            expressions.append(value.cast(pl.Int64, strict=False))
     for col in _PARQUET_FLOAT_COLUMNS.get(table, set()):
         if col in frame.columns:
             expressions.append(pl.col(col).cast(pl.Float64, strict=False))
@@ -3477,6 +3480,52 @@ def _historical_pair_summaries(frame: pl.DataFrame) -> pl.DataFrame:
     )
 
 
+def _official_pair_summaries(frame: pl.DataFrame, section_ids: Iterable[Any]) -> Optional[pl.DataFrame]:
+    """One row per pair with ACBL's own percentage, best first within section and direction.
+
+    The historical file has no boards without a contract or a deal. So the mean of a pair's boards there is not its
+    result, and a pair can be missing there. boards_in_board_results counts the boards that are there.
+    None when ACBL's list of pairs is not here, or older than the file.
+    """
+    pairs = _collect_parquet_rows(
+        "pair_summaries", "section_id", section_ids,
+        ("id", "section_id", "pair_number", "direction", "percentage", "boards_played", "adjustment"))
+    if pairs is None or not {"ns_pair_summary_id", "ew_pair_summary_id", "section_name"}.issubset(frame.columns):
+        return None
+    seated = pl.concat([
+        frame.select(
+            pl.col(f"{direction.lower()}_pair_summary_id").cast(pl.Int64, strict=False).alias("id"),
+            "section_name",
+            *(pl.col(f"Player_ID_{seat}").alias(f"player_id_{n}") for n, seat in enumerate(direction, 1)),
+            *(pl.col(f"Player_Name_{seat}").alias(f"player_name_{n}") for n, seat in enumerate(direction, 1)),
+        )
+        for direction in ("NS", "EW")
+    ]).group_by("id").agg(pl.all().first(), pl.len().alias("boards_in_board_results"))
+    if seated.join(pairs, on="id", how="anti").height:
+        return None
+    section_names = pairs.join(seated, on="id").select("section_id", "section_name").unique()
+    seated = seated.drop("section_name")
+    missing = pairs.join(seated, on="id", how="anti")["id"].to_list()
+    players = _collect_parquet_rows("players", "pair_summary_id", missing, ("id", "pair_summary_id", "id_number", "name"))
+    if players is not None:
+        first, last = pl.all().first().name.suffix("_1"), pl.all().last().name.suffix("_2")
+        seated = pl.concat([seated, players.sort("id").select(
+            pl.col("pair_summary_id").alias("id"), pl.col("id_number").alias("player_id"),
+            pl.col("name").map_elements(_given_name_first, return_dtype=pl.String).alias("player_name"),
+        ).group_by("id", maintain_order=True).agg(first, last)], how="diagonal_relaxed")
+    return (
+        pairs.join(section_names, on="section_id")
+        .join(seated, on="id", how="left")
+        .filter(pl.any_horizontal(pl.col("boards_played", "boards_in_board_results").is_not_null()))    # the others did not play
+        .sort("section_name", pl.col("direction") == "EW", "percentage", descending=[False, False, True], nulls_last=True)
+        .select(
+            "section_name", "pair_number", "player_id_1", "player_id_2", "player_name_1", "player_name_2", "percentage",
+            pl.col("direction").alias("pair_direction"), pl.col("boards_played").cast(pl.Int64, strict=False),
+            pl.col("boards_in_board_results").fill_null(0), "adjustment",
+        )
+    )
+
+
 _PROJECTION_SOURCE = "historical augmented parquet projection"
 
 
@@ -3503,7 +3552,7 @@ def session_frames_from_augmented_parquet(
         *(f"Player_Name_{seat}" for seat in "NESW"),
     ]
     selected = [name for name in wanted if name in available]
-    frame = _collect_retry(lazy.select(selected))
+    frame = _collect_retry(lazy.select(*selected, *(["section_id"] if "section_id" in available else [])))
     if frame is None:
         raise ClubApiError(
             f"Could not read historical session {session_id}",
@@ -3513,7 +3562,8 @@ def session_frames_from_augmented_parquet(
         _record_club_parquet_query(session_id, False)
         return None
     _record_club_parquet_query(session_id, True)
-    frame = _normalize_postmortem_frame(frame)
+    section_ids = frame["section_id"].unique().to_list() if "section_id" in frame.columns else []
+    frame = _normalize_postmortem_frame(frame.drop("section_id", strict=False))
 
     event_columns = [
         name for name in (
@@ -3534,7 +3584,10 @@ def session_frames_from_augmented_parquet(
         [name for name in ("section_name", "Board") if name in frame.columns]
     )
 
-    pair_summaries = _historical_pair_summaries(frame)
+    pair_summaries = _official_pair_summaries(frame, section_ids)
+    official = pair_summaries is not None
+    if not official:
+        pair_summaries = _historical_pair_summaries(frame)
     hand_records = (
         frame.select(["Board", "PBN"]).unique(maintain_order=True)
         if {"Board", "PBN"}.issubset(frame.columns)
@@ -3558,6 +3611,12 @@ def session_frames_from_augmented_parquet(
             "Projected analytical tables; not the original raw JSON schema."
         ),
         "percentage_scale": "0-100 for projected pair summaries/standings",
+        "standings_source": (
+            "ACBL's official percentages. Boards without a contract or a deal are not in board_results: "
+            "compare a pair's boards_in_board_results with its boards_played."
+            if official else
+            "Mean of a pair's boards in board_results; ACBL's official percentage can differ."
+        ),
     }
 
 

@@ -680,6 +680,29 @@ def join_tournament_sides(brs_df: pl.DataFrame) -> pl.DataFrame:
     return joined.drop('_section', 'opponent_pair_number', 'opponent_pair_names')
 
 
+def tournament_scores(brs_df: pl.DataFrame) -> pl.DataFrame:
+    """score_ns and score_ew of the joined tournament results as numbers. A passed-out board scores 0.
+
+    ACBL puts a star behind every E-W score of a one-winner (Howell) section ("-420*"). It tells the seat:
+    this pair sits N-S on other boards. The result is an ordinary one, with the opposite N-S score. Until
+    2026-12-25 all of these E-W scores were empty (996,255 published results). Two kinds still are: scores
+    that are not the opposite of the N-S score, and adjusted results, whose percentages don't add up to 100.
+    """
+    def number(score: pl.Expr) -> pl.Expr:
+        return pl.when(score == 'PASS').then(0).otherwise(score.cast(pl.Int16, strict=False))
+
+    brs_df = brs_df.with_columns(
+        pl.col('score_ew').str.ends_with('*').fill_null(False).alias('_starred'),
+        number(pl.col('score_ns')).alias('score_ns'),
+        number(pl.col('score_ew').str.strip_suffix('*')).alias('score_ew'),
+    )
+    ordinary = (pl.col('score_ew') == -pl.col('score_ns')) & ((pl.col('percentage_ns') + pl.col('percentage_ew') - 1).abs() < 0.001)
+    left_empty = pl.col('_starred') & ~ordinary.fill_null(False)
+    counts = brs_df.select(pl.col('_starred').sum(), left_empty.sum().alias('empty')).row(0)
+    print(f"E-W scores with a star (one-winner sections): {counts[0] - counts[1]:,} read, {counts[1]:,} left empty")
+    return brs_df.with_columns(pl.when(~left_empty).then(pl.col('score_ew')).alias('score_ew')).drop('_starred')
+
+
 def tournament_board_results_clean():
     """Process tournament board results."""
     print("Processing tournament board results...")
@@ -729,10 +752,8 @@ def tournament_board_results_clean():
             pl.col(column).is_not_null() & ~pl.col(column).str.contains(_PAIR_ID_CLEAN)
         ).height
         print(f"Pair ids with non-numeric text in {column}: {messy}")
-    brs_df = brs_df.with_columns(
+    brs_df = tournament_scores(brs_df).with_columns(
         pl.when(pl.col('declarer').is_null() | pl.col('declarer').eq('')).then(None).otherwise('declarer').replace_strict(mlBridgeLib.Direction_to_NESW_d, return_dtype=pl.Utf8).alias('declarer'),
-        pl.when(pl.col('score_ns') == 'PASS').then(0).otherwise(pl.col('score_ns').cast(pl.Int16, strict=False)).alias('score_ns'),
-        pl.when(pl.col('score_ew') == 'PASS').then(0).otherwise(pl.col('score_ew').cast(pl.Int16, strict=False)).alias('score_ew'),
         pl.concat_str([
             pl.col('session_id'),
             pl.lit('-'),

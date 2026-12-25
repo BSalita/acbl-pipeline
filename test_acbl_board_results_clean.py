@@ -16,6 +16,7 @@ from acbl_sql_to_board_results_clean import (
     pair_id_list,
     pair_summary_seats,
     superseded_club_games,
+    tournament_scores,
 )
 
 
@@ -101,6 +102,29 @@ class TournamentJoinTests(unittest.TestCase):
         out = self.join({"ns": self.PLAIN, "ew": self.EAST}, {"ns": self.PLAIN, "ew": self.EAST, "section": "B", "score": "450"})
         self.assertEqual(sorted(out.select("board_result_id", "score", "board_result_id_ew", "score_ew").rows()), [
             ("2601001-1A-1-A-1", "420", "2601001-1A-1-A-2", "-420"), ("2601001-1A-1-B-3", "450", "2601001-1A-1-B-4", "-450")])
+
+
+class TournamentScoreTests(unittest.TestCase):
+    def test_the_star_of_a_one_winner_section_is_no_part_of_the_score(self) -> None:
+        cases = [  # score N-S, score E-W, percentage N-S, percentage E-W, both scores as numbers
+            ("420", "-420*", 0.6, 0.4, (420, -420)),
+            ("-1100", "1100*", 0.0, 1.0, (-1100, 1100)),
+            ("PASS", "PASS", 0.5, 0.5, (0, 0)),
+            ("420", "-420*", 0.6, 0.6, (420, None)),        # adjusted: 60% to both sides
+            ("420", "-450*", 0.6, 0.4, (420, None)),        # not the same result
+            ("420", "-420*", None, None, (420, None)),
+            ("420", "-420", 0.6, 0.6, (420, -420)),         # no star: as before
+            ("AVE+", "AVE-*", 0.6, 0.4, (None, None)),
+            ("NS", "NS*", 0.0, 0.0, (None, None)),
+            (None, None, 0.0, 0.0, (None, None)),
+        ]
+        lines = pl.DataFrame([c[:4] for c in cases], orient="row", schema={
+            "score_ns": pl.String, "score_ew": pl.String, "percentage_ns": pl.Float32, "percentage_ew": pl.Float32})
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            out = tournament_scores(lines)
+        self.assertEqual(out.select("score_ns", "score_ew").rows(), [c[4] for c in cases])
+        self.assertEqual((out.columns, out.schema["score_ns"], out.schema["score_ew"]), (lines.columns, pl.Int16, pl.Int16))
+        self.assertIn("2 read, 5 left empty", said.getvalue())
 
 
 class OneWinnerDirectionTests(unittest.TestCase):

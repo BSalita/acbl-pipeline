@@ -515,6 +515,41 @@ def add_club_masterpoints_as_of(brs_df: pl.DataFrame, club_players: pl.DataFrame
     return out.sort("_mp_row").drop("_mp_row", "_mp_date")
 
 
+def join_tournament_sides(brs_df: pl.DataFrame) -> pl.DataFrame:
+    """One row per result: the North-South line with its East-West twin (suffix '_ew').
+
+    ACBL lists every result twice, once from each side, and each line names its opponents. The E-W line
+    finds its N-S twin by the pair number and the names. But ACBL gets the opponents' names by splitting
+    'first-second' at its hyphens, so a N-S pair with a hyphen in a name never fits: until 2026-12-25 no
+    such pair had a single result. Lines that found no twin go by both pair numbers.
+    The numbers alone would lose others, because in some sessions the opponents' number is -1.
+    """
+    brs_df = brs_df.with_columns(pl.col('board_result_id').str.split('-').list.slice(0, 4).list.join('-').alias('_section'))
+    ns = brs_df.filter(pl.col('orientation') == 'N-S').drop('orientation')
+    ew = brs_df.filter(pl.col('orientation') == 'E-W').drop('orientation')
+    result = ['session_id', '_section', 'board_number', 'contract', 'declarer']
+
+    named = ns.join(
+        ew,
+        left_on=[*result, 'pair_number', 'pair_names'],
+        right_on=[*result, 'opponent_pair_number', 'opponent_pair_names'],
+        how='inner',
+        suffix='_ew',
+    )
+    ns = ns.join(named, on='board_result_id', how='anti')
+    ew = ew.join(named, left_on='board_result_id', right_on='board_result_id_ew', how='anti')
+    numbered = ns.join(
+        ew,
+        left_on=[*result, 'pair_number', 'opponent_pair_number'],
+        right_on=[*result, 'opponent_pair_number', 'pair_number'],
+        how='inner',
+        suffix='_ew',
+    ).with_columns(pl.col('opponent_pair_number').alias('pair_number_ew'))
+    print(f"Results joined by the names: {named.height:,}, by the pair numbers: {numbered.height:,}; "
+          f"without a twin: N-S {ns.height - numbered['board_result_id'].n_unique():,}, E-W {ew.height - numbered['board_result_id_ew'].n_unique():,}")
+    return pl.concat([named, numbered.select(named.columns)]).drop('_section', 'opponent_pair_number', 'opponent_pair_names')
+
+
 def tournament_board_results_clean():
     """Process tournament board results."""
     print("Processing tournament board results...")
@@ -545,18 +580,7 @@ def tournament_board_results_clean():
         (pl.col('percentage') / 100).cast(pl.Float32).alias('percentage'),
     )
 
-    # Build NS/EW views
-    ns = brs_df.filter(pl.col('orientation') == 'N-S').drop(['orientation'])
-    ew = brs_df.filter(pl.col('orientation') == 'E-W').drop(['orientation'])
-
-    # Join without board_result_id or name fields
-    brs_df = ns.join(
-        ew,
-        left_on=['session_id', 'board_number', 'contract', 'declarer', 'pair_number', 'pair_names'], 
-        right_on=['session_id', 'board_number', 'contract', 'declarer', 'opponent_pair_number', 'opponent_pair_names'], 
-        how='inner',
-        suffix='_ew',
-    ).drop(['opponent_pair_number', 'opponent_pair_names'])
+    brs_df = join_tournament_sides(brs_df)
 
     for col in brs_df.columns:
         if col.endswith('_ew'):

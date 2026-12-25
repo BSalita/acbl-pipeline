@@ -1514,12 +1514,24 @@ def _extract_players_from_session(data: Dict[str, Any], session_id: Optional[str
     return rows
 
 
+def _without_outdated_games(games: pl.LazyFrame, event_id: str) -> pl.LazyFrame:
+    """Leave out the versions of a club game that a later, corrected one replaces.
+
+    Step 2b keeps them out of the results and saves their ids beside the results file.
+    """
+    outdated = AUGMENTED_PARQUET_FILE.with_name("acbl_club_superseded_games.parquet")
+    if not outdated.is_file():
+        return games
+    ids = pl.scan_parquet(outdated).select(pl.col("event_id").cast(pl.String).alias("_outdated"))
+    return games.join(ids, left_on=pl.col(event_id).cast(pl.String), right_on="_outdated", how="anti")
+
+
 def _club_games_from_parquet(club_id: str) -> List[Dict[str, Any]]:
     events = _parquet_scan("events")
     if events is None:
         return []
     df = _collect_retry(
-        events.filter(pl.col("club_id_number") == pl.lit(str(club_id))).select(
+        _without_outdated_games(events.filter(pl.col("club_id_number") == pl.lit(str(club_id))), "id").select(
             "id", "start_date", "name", "club_name", "type", "board_scoring_method"
         )
     )
@@ -1716,7 +1728,7 @@ def _player_games_from_parquet(player_id: str) -> List[Dict[str, Any]]:
         )
         .unique(subset="event_id", keep="first")
     )
-    df = _collect_retry(lazy)
+    df = _collect_retry(_without_outdated_games(lazy, "event_id"))
     if df is None or df.is_empty():
         return []
     rows = []

@@ -419,6 +419,10 @@ def club_board_results_clean(one_winner: bool = False):
     print("Looking for corrected games...")
     superseded = superseded_club_games(dfs_adbc)
     superseded_sections = dfs_adbc['sections'].filter(pl.col('session_id').is_in(superseded.implode()))['section_id']
+    # The results service lists the games from ACBL's tables: this tells it which of them are left out here.
+    dfs_adbc['sessions'].filter(pl.col('session_id').is_in(superseded.implode())).select('event_id', 'session_id').write_parquet(
+        acblPath.joinpath('acbl_club_superseded_games.parquet')
+    )
 
     # takes 1m30s/1m
     board_results = dfs_adbc['board_results']

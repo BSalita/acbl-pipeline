@@ -241,5 +241,30 @@ class BuiltPostmortemTests(unittest.TestCase):
         self.assertEqual(self.file.stat().st_mtime, 1_700_000_000)  # still the time it was built
 
 
+class OutdatedGameTests(unittest.TestCase):
+    def test_lists_of_games_leave_out_what_a_corrected_version_replaces(self) -> None:
+        games = (501, 502)
+        tables = {
+            "events": [{"id": str(n), "start_date": "12/01/2026", "name": "Open", "club_name": "Club", "club_id_number": "270001", "type": "PAIRS", "board_scoring_method": "MATCH_POINTS"} for n in games],
+            "sessions": [{"id": str(n + 100), "event_id": str(n), "game_date": "2026-12-01 00:00:00"} for n in games],
+            "sections": [{"id": str(n + 200), "session_id": str(n + 100)} for n in games],
+            "pair_summaries": [{"id": str(n + 300), "section_id": str(n + 200), "percentage": "55.00"} for n in games],
+            "players": [{"id_number": "1000001", "pair_summary_id": str(n + 300)} for n in games],
+        }
+
+        def lists() -> list:
+            return [sorted(row["session_id"] for row in rows) for rows in (svc._club_games_from_parquet("270001"), svc._player_games_from_parquet("1000001"))]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name, rows in tables.items():
+                pl.DataFrame(rows).write_parquet(folder / f"{name}.parquet")
+            with patch.object(svc, "_parquet_scan", side_effect=lambda name: pl.scan_parquet(folder / f"{name}.parquet")), \
+                    patch.object(svc, "AUGMENTED_PARQUET_FILE", folder / "results.parquet"):
+                self.assertEqual(lists(), [["501", "502"]] * 2)
+                pl.DataFrame({"event_id": [501], "session_id": [601]}).write_parquet(folder / "acbl_club_superseded_games.parquet")
+                self.assertEqual(lists(), [["502"]] * 2)
+
+
 if __name__ == "__main__":
     unittest.main()

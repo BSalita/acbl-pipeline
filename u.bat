@@ -7,6 +7,7 @@ rem
 rem Five small relationship tables support listings and lookups. The Stage 3c
 rem augmented monolith supplies complete historical club postmortems. The
 rem tournament monolith provides the same API/MCP path for tournaments.
+rem acbl_club_superseded_games names the outdated versions of corrected games.
 rem Recent session-details JSON (last 30 days) is the archive tier so results
 rem are served without live Cloudflare scrapes.
 
@@ -37,7 +38,7 @@ for %%F in (events players pair_summaries sections sessions) do (
         exit /b 1
     )
 )
-for %%F in (acbl_club_board_results_augmented acbl_tournament_board_results_augmented) do (
+for %%F in (acbl_club_board_results_augmented acbl_tournament_board_results_augmented acbl_club_superseded_games) do (
     xcopy "%SRC%\%%F.parquet" "%STAGE%\club_results_parquet\" /D /Y
     if errorlevel 1 (
         echo *** FAILED: copy of %%F.parquet

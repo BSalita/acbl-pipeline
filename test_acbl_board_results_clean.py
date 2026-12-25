@@ -12,6 +12,7 @@ from acbl_sql_to_board_results_clean import (
     get_club_schemas,
     get_tournament_schemas,
     join_tournament_sides,
+    clear_one_winner_directions,
     pair_id_list,
     pair_summary_seats,
     superseded_club_games,
@@ -100,6 +101,33 @@ class TournamentJoinTests(unittest.TestCase):
         out = self.join({"ns": self.PLAIN, "ew": self.EAST}, {"ns": self.PLAIN, "ew": self.EAST, "section": "B", "score": "450"})
         self.assertEqual(sorted(out.select("board_result_id", "score", "board_result_id_ew", "score_ew").rows()), [
             ("2601001-1A-1-A-1", "420", "2601001-1A-1-A-2", "-420"), ("2601001-1A-1-B-3", "450", "2601001-1A-1-B-4", "-450")])
+
+
+class OneWinnerDirectionTests(unittest.TestCase):
+    def cleared(self, pairs: list, tables: list, one_ranking: tuple = (1, 3, 7)) -> dict:
+        pair_summaries = pl.DataFrame(pairs, schema=["section_id", "pair_number", "direction"], orient="row").with_row_index("pair_summary_id")
+        results = pl.DataFrame(tables, schema=["section_id", "ns_pair", "ew_pair"], orient="row")
+        out = clear_one_winner_directions(pair_summaries, results, pl.Series(one_ranking, dtype=pl.Int64))
+        self.assertEqual(out.drop("direction").rows(), pair_summaries.drop("direction").rows())
+        return {section: rows["direction"].to_list() for (section,), rows in out.group_by("section_id", maintain_order=True)}
+
+    def test_a_pair_that_sits_on_the_other_side_shows_a_one_winner_section(self) -> None:
+        howell = [(1, 1, "NS"), (1, 2, "NS"), (1, 3, "EW"), (1, 4, "EW")]
+        self.assertEqual(self.cleared(howell, [(1, 1, 3), (1, 2, 4)]), {1: ["NS", "NS", "EW", "EW"]})       # every pair on its side
+        self.assertEqual(self.cleared(howell, [(1, 1, 3), (1, 1, 2)]), {1: [None] * 4})                     # 2 sits E-W
+        self.assertEqual(self.cleared(howell, [(1, 1, 3), (1, 3, 4)]), {1: [None] * 4})                     # 3 sits N-S
+
+    def test_a_switched_round_makes_no_one_winner_game(self) -> None:
+        two_rankings = [(2, 1, "NS"), (2, 2, "NS"), (2, 3, "EW"), (2, 4, "EW")]
+        self.assertEqual(self.cleared(two_rankings, [(2, 1, 3), (2, 2, 4), (2, 3, 1)]), {2: ["NS", "NS", "EW", "EW"]})
+
+    def test_numbers_that_both_sides_have_are_no_sign(self) -> None:
+        mitchell = [(7, 1, "NS"), (7, 2, "NS"), (7, 1, "EW"), (7, 2, "EW")]
+        self.assertEqual(self.cleared(mitchell, [(7, 1, 2), (7, 2, 1)]), {7: ["NS", "NS", "EW", "EW"]})
+
+    def test_unknown_numbers_other_sections_and_missing_directions(self) -> None:
+        pairs = [(1, 1, "NS"), (1, 2, "EW"), (2, 1, "NS"), (2, 2, "EW"), (3, 1, None), (3, 2, None)]
+        self.assertEqual(self.cleared(pairs, [(1, 2, 1), (2, 1, 2), (2, 9, 2), (3, 2, 1)]), {1: [None, None], 2: ["NS", "EW"], 3: [None, None]})
 
 
 def club_tables(*games: dict) -> dict:

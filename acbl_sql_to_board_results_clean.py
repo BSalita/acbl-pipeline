@@ -165,13 +165,39 @@ def superseded_club_games(tables: dict[str, pl.DataFrame]) -> pl.Series:
     return held.join(games, on='session_id').filter(pl.col('held') >= 0.8 * pl.col('tables'))['session_id'].sort()
 
 
+def clear_one_winner_directions(pair_summaries: pl.DataFrame, results: pl.DataFrame, one_ranking: pl.Series) -> pl.DataFrame:
+    """pair_summaries without the direction in the sections of one-winner games.
+
+    Many one-winner (Howell) games give their pairs a direction all the same. It says nothing there: a
+    pair sits N-S on some boards and E-W on others. Two signs together show such a section: ACBL ranks
+    all its pairs in one list (one_ranking: section_ids with winner_type 1), and a pair sits on the
+    other side than its direction says, under a number that no pair of that side has. Alone each sign
+    would take published two-winner games out: 226 sections have winner_type 1, and in 186 others a
+    round was played with the sides switched.
+    """
+    key = ['section_id', 'pair_number']
+    candidate = pl.col('section_id').is_in(one_ranking.implode())
+    named = pair_summaries.filter(candidate & pl.col('direction').is_not_null()).select(*key, 'direction').unique()
+    results = results.select('section_id', 'ns_pair', 'ew_pair').filter(candidate)
+    changes = []
+    for side, column in (('NS', 'ns_pair'), ('EW', 'ew_pair')):
+        seated = results.select('section_id', pl.col(column).alias('pair_number')).unique()
+        changes.append(
+            seated.join(named, on=key, how='semi').join(named.filter(pl.col('direction') == side), on=key, how='anti')['section_id']
+        )
+    sections = pl.concat(changes).unique()
+    print(f"One-winner sections whose pairs have a direction: {len(sections):,}")
+    one_winner = pl.col('section_id').is_in(sections.implode())
+    return pair_summaries.with_columns(pl.when(~one_winner).then(pl.col('direction')).alias('direction'))
+
+
 def pair_summary_seats(pair_summaries: pl.DataFrame, players: pl.DataFrame, one_winner: bool = False) -> tuple[pl.DataFrame, pl.DataFrame]:
     """(N-S lookup, E-W lookup): section_id, pair_number -> pair_summary_id.
 
-    ACBL gives the pairs of a one-winner (Howell) game no direction: a pair sits N-S on some
-    boards and E-W on others, and its number alone identifies it. By default these pairs are in
-    neither lookup, so their games are left out: the postmortem reports, pair Elo and the rankings
-    per direction are written for two-winner games (user's decision, 2026-12-23).
+    The pairs of a one-winner (Howell) game have no direction (see clear_one_winner_directions): a
+    pair sits N-S on some boards and E-W on others, and its number alone identifies it. By default
+    these pairs are in neither lookup, so their games are left out: the postmortem reports, pair Elo
+    and the rankings per direction are written for two-winner games (user's decision, 2026-12-23).
 
     With one_winner such a pair is in both lookups. Still left out are sections that repeat a pair
     number (397 of 457,759 on 2026-12-23: the number does not say which pair sat there) and
@@ -399,6 +425,13 @@ def club_board_results_clean(one_winner: bool = False):
     boards = dfs_adbc['boards']
     brs_df = board_results.join(boards, on='board_id', how='left')
     del board_results, boards
+    one_ranking = read_parquet_query(
+        parquet_dir,
+        "SELECT sections.id AS section_id FROM sections JOIN sessions ON sessions.id = sections.session_id "
+        "JOIN events ON events.id = sessions.event_id WHERE events.winner_type = '1'",
+        {'section_id': pl.Int64},
+    )['section_id']
+    dfs_adbc['pair_summaries'] = clear_one_winner_directions(dfs_adbc['pair_summaries'], brs_df, one_ranking)
     
     print("Cleaning declarer and scores...")
     outdated = pl.col('section_id').is_in(superseded_sections.implode()).fill_null(False)

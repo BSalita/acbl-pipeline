@@ -420,9 +420,7 @@ def club_board_results_clean(one_winner: bool = False):
     superseded = superseded_club_games(dfs_adbc)
     superseded_sections = dfs_adbc['sections'].filter(pl.col('session_id').is_in(superseded.implode()))['section_id']
     # The results service lists the games from ACBL's tables: this tells it which of them are left out here.
-    dfs_adbc['sessions'].filter(pl.col('session_id').is_in(superseded.implode())).select('event_id', 'session_id').write_parquet(
-        acblPath.joinpath('acbl_club_superseded_games.parquet')
-    )
+    superseded_games = dfs_adbc['sessions'].filter(pl.col('session_id').is_in(superseded.implode())).select('event_id', 'session_id')
 
     # takes 1m30s/1m
     board_results = dfs_adbc['board_results']
@@ -541,6 +539,10 @@ def club_board_results_clean(one_winner: bool = False):
     acbl_board_results_filename = f'acbl_club_board_results_cleaned.parquet'
     acbl_board_results_file = acblPath.joinpath(acbl_board_results_filename)
     brs_df.write_parquet(acbl_board_results_file)
+    # In one piece, and only now: a run that stops halfway leaves the list that fits the results it leaves.
+    superseded_file = acblPath.joinpath('acbl_club_superseded_games.parquet')
+    superseded_games.write_parquet(superseded_file.with_suffix('.tmp'))
+    superseded_file.with_suffix('.tmp').replace(superseded_file)
     print(f"Saved {acbl_board_results_filename}: shape:{brs_df.shape}, size:{acbl_board_results_file.stat().st_size}")
     
     return brs_df
